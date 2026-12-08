@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust compiler unit & pass tests
+        run: cargo test --all-targets
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install JAX (CPU) and NumPy
+        run: pip install --upgrade pip && pip install jax jaxlib numpy
+
+      - name: Compile and verify all 5 Triton kernels on CPU (interpret=True)
+        run: |
+          set -euo pipefail
+          for kernel in \
+            examples/01_vector_add.py \
+            examples/02_fused_rmsnorm.py \
+            examples/03_fused_swiglu.py \
+            examples/04_rope.py \
+            examples/05_blocked_matmul.py
+          do
+            echo ">>> Compiling & verifying $kernel"
+            cargo run -- compile "$kernel" --target tpu-v6e --verify --out /tmp/out.py
+            python /tmp/out.py
+          done
