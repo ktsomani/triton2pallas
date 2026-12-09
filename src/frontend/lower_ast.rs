@@ -313,7 +313,7 @@ impl Lowerer {
                                 span: span_of(assign),
                             });
                         }
-                        for (target_expr, elem_id) in tup.elts.iter().zip(elems.into_iter()) {
+                        for (target_expr, elem_id) in tup.elts.iter().zip(elems) {
                             let ast::Expr::Name(n) = target_expr else {
                                 return Err(Diagnostic::UnsupportedConstruct {
                                     construct: "nested tuple unpacking".into(),
@@ -1415,10 +1415,8 @@ impl Lowerer {
                 let rhs = self.lower_expr(&call.args[1])?;
                 let ty = match self.ty_of(lhs) {
                     IrType::Tile { elem, mut shape } => {
-                        if let Some(last) = shape.last_mut() {
-                            if let DimExpr::Const(n) = last {
-                                *n *= 2;
-                            }
+                        if let Some(DimExpr::Const(n)) = shape.last_mut() {
+                            *n *= 2;
                         }
                         IrType::Tile { elem, shape }
                     }
