@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "triton2pallas"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ariadne",
  "clap",

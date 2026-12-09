@@ -1,6 +1,6 @@
 [package]
 name = "triton2pallas"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Deterministic Triton-to-JAX/Pallas TPU Mosaic compiler with 3-tier lowering and static hardware verification"
 

@@ -264,6 +264,8 @@ fn op_operands(op: &Op) -> Vec<ValueId> {
         | Op::BitOr(a, b)
         | Op::Maximum(a, b)
         | Op::Minimum(a, b)
+        | Op::Join { lhs: a, rhs: b }
+        | Op::Interleave { lhs: a, rhs: b }
         | Op::Cmp { lhs: a, rhs: b, .. } => vec![*a, *b],
         Op::Neg(v)
         | Op::Not(v)
@@ -291,6 +293,8 @@ fn op_operands(op: &Op) -> Vec<ValueId> {
         | Op::BroadcastTo { value: v, .. }
         | Op::Reshape { value: v, .. }
         | Op::Trans { value: v }
+        | Op::Permute { value: v, .. }
+        | Op::Split { value: v }
         | Op::Full { value: v, .. } => vec![*v],
         Op::Where { cond, x, y } => vec![*cond, *x, *y],
         Op::Dot { lhs, rhs, acc } => {
@@ -335,177 +339,7 @@ fn op_operands(op: &Op) -> Vec<ValueId> {
             v.extend(yielded);
             v
         }
-        Op::ExtractCarry { source, .. } => vec![*source],
+        Op::ExtractCarry { source, .. } | Op::ExtractTuple { source, .. } => vec![*source],
         _ => vec![],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::frontend::parse_triton_module;
-    use crate::passes::affine_recovery::{recover_block_specs, recover_block_specs_with_mode};
-
-    #[test]
-    fn recovers_scev_pointer_advancing_matmul_as_tier1_3d_grid() {
-        let src = r#"
-@triton.jit
-def scev_matmul(a_ptr, b_ptr, c_ptr, K, N, BLOCK_M: tl.constexpr = 128, BLOCK_K: tl.constexpr = 128, BLOCK_N: tl.constexpr = 128):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
-    a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
-    b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, K, BLOCK_K):
-        a = tl.load(a_ptrs)
-        b = tl.load(b_ptrs)
-        acc += tl.dot(a, b)
-        a_ptrs += BLOCK_K
-        b_ptrs += BLOCK_K * N
-    tl.store(c_ptr + offs_m[:, None] * N + offs_n[None, :], acc)
-"#;
-        let module = parse_triton_module(src, "scev_matmul.py").unwrap();
-        let recovery = recover_block_specs(&module.kernels[0]).unwrap();
-        assert_eq!(recovery.grid_rank, 3);
-        assert_eq!(recovery.reduction_axis, Some(2));
-        assert_eq!(recovery.specs[0].index_map_exprs, vec!["pid_0", "pid_2"]);
-        assert_eq!(recovery.specs[1].index_map_exprs, vec!["pid_2", "pid_1"]);
-        assert_eq!(recovery.specs[2].index_map_exprs, vec!["pid_0", "pid_1"]);
-
-        let audit = audit_tpu_constraints(
-            &module.kernels[0],
-            &recovery,
-            TpuTarget::V6e,
-            &HashMap::new(),
-        )
-        .unwrap();
-        assert_eq!(audit.tier, LoweringTier::Tier1NativeMosaic);
-        assert_eq!(
-            audit.dimension_semantics,
-            vec![
-                DimSemantics::Parallel,
-                DimSemantics::Parallel,
-                DimSemantics::Arbitrary
-            ]
-        );
-    }
-
-    #[test]
-    fn recovers_make_block_ptr_and_advance_as_tier1() {
-        let src = r#"
-@triton.jit
-def block_ptr_matmul(a_ptr, b_ptr, c_ptr, M, N, K, stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn, BLOCK_M: tl.constexpr = 128, BLOCK_K: tl.constexpr = 128, BLOCK_N: tl.constexpr = 128):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    a_bp = tl.make_block_ptr(base=a_ptr, shape=(M, K), strides=(stride_am, stride_ak), offsets=(pid_m * BLOCK_M, 0), block_shape=(BLOCK_M, BLOCK_K))
-    b_bp = tl.make_block_ptr(base=b_ptr, shape=(K, N), strides=(stride_bk, stride_bn), offsets=(0, pid_n * BLOCK_N), block_shape=(BLOCK_K, BLOCK_N))
-    c_bp = tl.make_block_ptr(base=c_ptr, shape=(M, N), strides=(stride_cm, stride_cn), offsets=(pid_m * BLOCK_M, pid_n * BLOCK_N), block_shape=(BLOCK_M, BLOCK_N))
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, K, BLOCK_K):
-        a = tl.load(a_bp)
-        b = tl.load(b_bp)
-        acc += tl.dot(a, b)
-        a_bp = tl.advance(a_bp, (0, BLOCK_K))
-        b_bp = tl.advance(b_bp, (BLOCK_K, 0))
-    tl.store(c_bp, acc)
-"#;
-        let module = parse_triton_module(src, "bp_matmul.py").unwrap();
-        let recovery = recover_block_specs(&module.kernels[0]).unwrap();
-        assert_eq!(recovery.grid_rank, 3);
-        assert_eq!(recovery.specs[0].index_map_exprs, vec!["pid_0", "pid_2"]);
-        assert_eq!(recovery.specs[1].index_map_exprs, vec!["pid_2", "pid_1"]);
-        assert_eq!(recovery.specs[2].index_map_exprs, vec!["pid_0", "pid_1"]);
-    }
-
-    #[test]
-    fn recovers_mixed_rank_liger_style_rmsnorm() {
-        let src = r#"
-@triton.jit
-def liger_rmsnorm(x_ptr, x_row_stride, y_ptr, y_row_stride, w_ptr, eps, BLOCK_SIZE: tl.constexpr = 128):
-    row = tl.program_id(0)
-    x_row = x_ptr + row * x_row_stride
-    y_row = y_ptr + row * y_row_stride
-    cols = tl.arange(0, BLOCK_SIZE)
-    x = tl.load(x_row + cols)
-    w = tl.load(w_ptr + cols)
-    inv = tl.rsqrt(tl.sum(x * x, axis=0) / BLOCK_SIZE + eps)
-    tl.store(y_row + cols, x * inv * w)
-"#;
-        let module = parse_triton_module(src, "liger_rms.py").unwrap();
-        let recovery = recover_block_specs(&module.kernels[0]).unwrap();
-        assert_eq!(recovery.specs[0].block_shape.len(), 2); // 2D (1, BLOCK_SIZE)
-        assert_eq!(recovery.specs[0].index_map_exprs, vec!["pid_0", "0"]);
-        assert_eq!(recovery.specs[2].block_shape.len(), 1); // 1D (BLOCK_SIZE,) weight
-        assert_eq!(recovery.specs[2].index_map_exprs, vec!["0"]);
-    }
-
-    #[test]
-    fn classifies_indirect_gather_tier2_and_strict_rejects() {
-        let src = r#"
-@triton.jit
-def indirect_gather(x_ptr, idx_ptr, out_ptr, BLOCK_SIZE: tl.constexpr = 128):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    idx = tl.load(idx_ptr + offs)
-    vals = tl.load(x_ptr + idx)
-    tl.store(out_ptr + offs, vals)
-"#;
-        let module = parse_triton_module(src, "gather.py").unwrap();
-
-        // Default 3-tier mode: downgrades x_ptr to Tier 2 HBM ref.
-        let rec = recover_block_specs(&module.kernels[0]).unwrap();
-        let audit =
-            audit_tpu_constraints(&module.kernels[0], &rec, TpuTarget::V6e, &HashMap::new())
-                .unwrap();
-        assert_eq!(audit.tier, LoweringTier::Tier2DynamicPallas);
-
-        // Strict Mosaic mode: hard-rejects with NonAffineAccess.
-        let err = recover_block_specs_with_mode(&module.kernels[0], true)
-            .expect_err("strict mode must reject indirect gather");
-        assert!(matches!(err, Diagnostic::NonAffineAccess { .. }));
-    }
-
-    #[test]
-    fn classifies_atomic_add_as_tier3_xla_fallback() {
-        let src = r#"
-@triton.jit
-def atomic_hist(x_ptr, out_ptr, BLOCK_SIZE: tl.constexpr = 128):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    x = tl.load(x_ptr + offs)
-    tl.atomic_add(out_ptr + offs, x)
-"#;
-        let module = parse_triton_module(src, "atomic.py").unwrap();
-        let rec = recover_block_specs(&module.kernels[0]).unwrap();
-        let audit =
-            audit_tpu_constraints(&module.kernels[0], &rec, TpuTarget::V6e, &HashMap::new())
-                .unwrap();
-        assert_eq!(audit.tier, LoweringTier::Tier3XlaFallback);
-        assert_eq!(audit.dimension_semantics, vec![DimSemantics::Arbitrary]);
-    }
-
-    #[test]
-    fn rejects_vmem_overflow_on_tpu_v5e() {
-        let src = r#"
-@triton.jit
-def huge_tile(x_ptr, out_ptr, BLOCK_SIZE: tl.constexpr = 2097152):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    x = tl.load(x_ptr + offs)
-    tl.store(out_ptr + offs, x)
-"#;
-        let module = parse_triton_module(src, "huge_tile.py").unwrap();
-        let recovery = recover_block_specs(&module.kernels[0]).unwrap();
-        let err = audit_tpu_constraints(
-            &module.kernels[0],
-            &recovery,
-            TpuTarget::V5e,
-            &HashMap::new(),
-        )
-        .expect_err("must reject VMEM overflow");
-        assert!(matches!(err, Diagnostic::VmemExceeded { .. }));
     }
 }

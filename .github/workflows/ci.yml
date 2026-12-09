@@ -15,6 +15,13 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting and Clippy lints
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
 
       - name: Run Rust unit tests
         run: cargo test --all-targets
@@ -32,7 +39,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install jax
 
-      - name: Audit, compile, and numerically verify all 11 Triton kernels
+      - name: Audit, compile, and numerically verify all 12 Triton kernels
         run: |
           set -euo pipefail
           for f in examples/*.py; do
@@ -42,9 +49,17 @@ jobs:
             python /tmp/generated_pallas.py
           done
 
-      - name: Verify compile-time tl.constexpr specialization (--const OFFSET=1)
+      - name: Verify tl.constexpr specialization (--const OFFSET=1) and TPU auto-retiling (--retile)
         run: |
           set -euo pipefail
           ./target/release/triton2pallas compile examples/11_liger_rmsnorm_constexpr.py \
             --target tpu-v6e --const OFFSET=1 --verify -o /tmp/liger_gemma.py
           python /tmp/liger_gemma.py
+
+          if ./target/release/triton2pallas audit examples/11_liger_rmsnorm_constexpr.py --target tpu-v6e --retile 2>&1 | grep -q "W202"; then
+            echo "Expected 0 W202 alignment warnings after --retile"
+            exit 1
+          fi
+          ./target/release/triton2pallas compile examples/11_liger_rmsnorm_constexpr.py \
+            --target tpu-v6e --retile --verify -o /tmp/liger_retiled.py
+          python /tmp/liger_retiled.py

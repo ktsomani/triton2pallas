@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use triton2pallas::codegen::pallas::emit_pallas_module;
 use triton2pallas::frontend::parse_triton_module_with_consts;
-use triton2pallas::passes::affine_recovery::recover_block_specs_with_mode;
+use triton2pallas::passes::affine_recovery::{recover_block_specs_with_mode, retile_for_tpu};
 use triton2pallas::passes::tpu_audit::audit_tpu_constraints;
 use triton2pallas::verify::emit_verify_harness;
 use triton2pallas::TpuTarget;
@@ -12,7 +12,7 @@ use triton2pallas::TpuTarget;
 #[derive(Parser)]
 #[command(
     name = "triton2pallas",
-    version = "0.3.0",
+    version = "0.4.0",
     about = "Deterministic Triton-to-JAX/Pallas TPU Mosaic compiler with 3-tier lowering and static hardware verification"
 )]
 struct Cli {
@@ -32,6 +32,9 @@ enum Commands {
         /// Reject non-affine accesses instead of downgrading to Tier 2 HBM refs.
         #[arg(long)]
         strict_mosaic: bool,
+        /// Auto-vectorize 1-row-per-program (1, BLOCK) kernels into TPU-native (8, BLOCK) tiles.
+        #[arg(long)]
+        retile: bool,
         /// Override tl.constexpr values (repeatable, e.g. --const IS_CAUSAL=1 --const BLOCK_SIZE=128).
         #[arg(long = "const", value_parser = parse_const_kv)]
         consts: Vec<(String, i64)>,
@@ -49,6 +52,8 @@ enum Commands {
         target: TpuTarget,
         #[arg(long)]
         strict_mosaic: bool,
+        #[arg(long)]
+        retile: bool,
         #[arg(long = "const", value_parser = parse_const_kv)]
         consts: Vec<(String, i64)>,
     },
@@ -78,6 +83,7 @@ fn main() {
             input,
             target,
             strict_mosaic,
+            retile,
             consts,
             verify,
             out,
@@ -100,13 +106,16 @@ fn main() {
 
             let mut full_py = String::new();
             for kernel in &module.kernels {
-                let recovery = match recover_block_specs_with_mode(kernel, strict_mosaic) {
+                let mut recovery = match recover_block_specs_with_mode(kernel, strict_mosaic) {
                     Ok(r) => r,
                     Err(d) => {
                         d.eprint(&filename, &source);
                         std::process::exit(1);
                     }
                 };
+                if retile {
+                    retile_for_tpu(&mut recovery);
+                }
                 let audit = match audit_tpu_constraints(kernel, &recovery, target, &const_usize) {
                     Ok(a) => a,
                     Err(d) => {
@@ -155,6 +164,7 @@ fn main() {
             input,
             target,
             strict_mosaic,
+            retile,
             consts,
         } => {
             let (filename, source) = read_source(&input);
@@ -174,13 +184,16 @@ fn main() {
             };
 
             for kernel in &module.kernels {
-                let recovery = match recover_block_specs_with_mode(kernel, strict_mosaic) {
+                let mut recovery = match recover_block_specs_with_mode(kernel, strict_mosaic) {
                     Ok(r) => r,
                     Err(d) => {
                         d.eprint(&filename, &source);
                         std::process::exit(1);
                     }
                 };
+                if retile {
+                    retile_for_tpu(&mut recovery);
+                }
                 let audit = match audit_tpu_constraints(kernel, &recovery, target, &const_usize) {
                     Ok(a) => a,
                     Err(d) => {

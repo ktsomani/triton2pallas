@@ -33,6 +33,8 @@ pub struct BlockSpec {
     pub index_map_exprs: Vec<String>,
     /// Grid axes referenced by this pointer's `index_map`.
     pub grid_axes: Vec<u8>,
+    /// Tensor dimensions indexed by a loop induction variable (for Tier 2 `pl.ds(iv, block_dim)` slicing).
+    pub dynamic_loop_axes: Vec<usize>,
     pub span: Span,
 }
 
@@ -52,6 +54,7 @@ pub struct AffineRecoveryResult {
     pub grid_rank: usize,
     pub reduction_axis: Option<u8>,
     pub has_loop_carried_compute: bool,
+    pub retiled_rows: Option<usize>,
     pub tier_reasons: Vec<TierReason>,
 }
 
@@ -253,7 +256,7 @@ struct RecoveryCtx<'a> {
     tier_reasons: Vec<TierReason>,
 }
 
-/// Run affine + SCEV pointer recovery with 3-tier fallback enabled (default v0.3 mode).
+/// Run affine + SCEV pointer recovery with 3-tier fallback enabled (default v0.3+ mode).
 pub fn recover_block_specs(kernel: &Kernel) -> Result<AffineRecoveryResult, Diagnostic> {
     recover_block_specs_with_mode(kernel, false)
 }
@@ -301,7 +304,7 @@ pub fn recover_block_specs_with_mode(
     for p in &kernel.params {
         if let Some(mut spec) = ctx.specs.remove(&p.name) {
             let mut had_unbounded_loop_iv = false;
-            for expr in &mut spec.index_map_exprs {
+            for (dim_idx, expr) in spec.index_map_exprs.iter_mut().enumerate() {
                 if expr == "__loop_iv__" {
                     if let Some(k_ax) = reduction_axis {
                         *expr = format!("pid_{k_ax}");
@@ -311,6 +314,9 @@ pub fn recover_block_specs_with_mode(
                     } else {
                         *expr = "0".to_string();
                         had_unbounded_loop_iv = true;
+                        if !spec.dynamic_loop_axes.contains(&dim_idx) {
+                            spec.dynamic_loop_axes.push(dim_idx);
+                        }
                     }
                 }
             }
@@ -319,7 +325,7 @@ pub fn recover_block_specs_with_mode(
                 ctx.tier_reasons.push(TierReason {
                     tier: LoweringTier::Tier2DynamicPallas,
                     construct: format!("loop-indexed load on `{}`", spec.param_name),
-                    reason: "Pointer advances inside a general loop-carried region; binding tensor in HBM for dynamic slicing inside `lax.fori_loop`".into(),
+                    reason: "Pointer advances inside a general loop-carried region; binding tensor in HBM for `pl.ds` dynamic slicing inside `jax.lax.fori_loop`".into(),
                     span: spec.span,
                 });
             }
@@ -332,8 +338,40 @@ pub fn recover_block_specs_with_mode(
         grid_rank,
         reduction_axis,
         has_loop_carried_compute: ctx.has_loop_carried_compute,
+        retiled_rows: None,
         tier_reasons: ctx.tier_reasons,
     })
+}
+
+/// TPU VPU auto-retiling pass (`--retile`): vectorizes 1-row-per-program `(1, BLOCK_N)`
+/// GPU kernels into TPU-native `(8, BLOCK_N)` tiles to eliminate 87.5% sublane padding waste.
+pub fn retile_for_tpu(recovery: &mut AffineRecoveryResult) {
+    if recovery.grid_rank != 1 || recovery.reduction_axis.is_some() {
+        return;
+    }
+
+    let has_unit_row_spec = recovery.specs.iter().any(|s| {
+        s.memory_space == MemorySpace::Vmem
+            && s.block_shape.len() == 2
+            && matches!(s.block_shape[0], DimExpr::Const(1))
+            && s.index_map_exprs.first().is_some_and(|e| e == "pid_0")
+    });
+
+    if !has_unit_row_spec {
+        return;
+    }
+
+    const TPU_SUBLANES: usize = 8;
+    for spec in &mut recovery.specs {
+        if spec.memory_space == MemorySpace::Vmem
+            && spec.block_shape.len() == 2
+            && matches!(spec.block_shape[0], DimExpr::Const(1))
+            && spec.index_map_exprs.first().is_some_and(|e| e == "pid_0")
+        {
+            spec.block_shape[0] = DimExpr::Const(TPU_SUBLANES);
+        }
+    }
+    recovery.retiled_rows = Some(TPU_SUBLANES);
 }
 
 impl<'a> RecoveryCtx<'a> {
@@ -706,6 +744,7 @@ impl<'a> RecoveryCtx<'a> {
                     block_shape: vec![DimExpr::Const(128)],
                     index_map_exprs: vec!["0".to_string()],
                     grid_axes: Vec::new(),
+                    dynamic_loop_axes: Vec::new(),
                     span,
                 };
                 self.insert_or_merge_spec(spec);
@@ -734,6 +773,11 @@ impl<'a> RecoveryCtx<'a> {
                 }
                 if spec.memory_space == MemorySpace::Hbm {
                     existing.memory_space = MemorySpace::Hbm;
+                }
+                for ax in &spec.dynamic_loop_axes {
+                    if !existing.dynamic_loop_axes.contains(ax) {
+                        existing.dynamic_loop_axes.push(*ax);
+                    }
                 }
             })
             .or_insert(spec);
@@ -1031,6 +1075,7 @@ fn synthesize_block_spec_from_block_ptr(
         block_shape: block_shape.to_vec(),
         index_map_exprs,
         grid_axes,
+        dynamic_loop_axes: Vec::new(),
         span,
     }
 }
@@ -1113,6 +1158,7 @@ fn synthesize_block_spec(base: &str, offset: &AffineExpr, role: RefRole, span: S
         block_shape,
         index_map_exprs,
         grid_axes,
+        dynamic_loop_axes: Vec::new(),
         span,
     }
 }

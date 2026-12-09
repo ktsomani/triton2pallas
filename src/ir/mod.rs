@@ -2,33 +2,9 @@ pub mod display;
 
 use crate::diagnostics::Span;
 use std::collections::BTreeMap;
+use std::fmt;
 
-/// Unique SSA value identifier (`%0`, `%1`, ...).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ValueId(pub u32);
-
-/// Classification of how cleanly a Triton kernel maps to TPU Mosaic hardware.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum LoweringTier {
-    /// Tier 1: Native Pallas TPU Mosaic (static BlockSpecs, VMEM DMA, MXU/VPU).
-    Tier1NativeMosaic,
-    /// Tier 2: Emulated Dynamic Pallas (`lax.fori_loop`, `lax.cond`, `lax.while_loop`, HBM dynamic slices).
-    Tier2DynamicPallas,
-    /// Tier 3: XLA / JAX fallback (GPU-only atomics lowered via scatter/serialization).
-    Tier3XlaFallback,
-}
-
-impl LoweringTier {
-    pub fn label(self) -> &'static str {
-        match self {
-            LoweringTier::Tier1NativeMosaic => "Tier 1 (Native TPU Mosaic)",
-            LoweringTier::Tier2DynamicPallas => "Tier 2 (Emulated Dynamic Pallas)",
-            LoweringTier::Tier3XlaFallback => "Tier 3 (XLA Fallback)",
-        }
-    }
-}
-
-/// Scalar element data types supported by TileIR and JAX/Pallas lowering.
+/// Scalar element types supported in `TileIR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
     F32,
@@ -51,19 +27,6 @@ impl DType {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DType::F32 => "f32",
-            DType::F16 => "f16",
-            DType::BF16 => "bf16",
-            DType::FP8 => "fp8",
-            DType::I32 => "i32",
-            DType::I64 => "i64",
-            DType::I8 => "i8",
-            DType::Bool => "bool",
-        }
-    }
-
     pub fn jnp_dtype(self) -> &'static str {
         match self {
             DType::F32 => "jnp.float32",
@@ -78,31 +41,41 @@ impl DType {
     }
 }
 
-/// Symbolic or static tile dimension expression.
+/// Symbolic or static tile dimension (`BLOCK_SIZE` or `128`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DimExpr {
     Const(usize),
     Param(String),
 }
 
-/// Static type of an SSA value in TileIR.
+impl fmt::Display for DimExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DimExpr::Const(v) => write!(f, "{v}"),
+            DimExpr::Param(name) => write!(f, "{name}"),
+        }
+    }
+}
+
+/// SSA value type in `TileIR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrType {
     Scalar(DType),
+    Tile { elem: DType, shape: Vec<DimExpr> },
     Ptr { elem: DType },
     BlockPtr { elem: DType, shape: Vec<DimExpr> },
-    Tile { elem: DType, shape: Vec<DimExpr> },
+    Tuple(Vec<IrType>),
     Void,
 }
 
 impl IrType {
     pub fn dtype(&self) -> Option<DType> {
         match self {
-            IrType::Scalar(dt)
-            | IrType::Ptr { elem: dt }
-            | IrType::BlockPtr { elem: dt, .. }
-            | IrType::Tile { elem: dt, .. } => Some(*dt),
-            IrType::Void => None,
+            IrType::Scalar(d)
+            | IrType::Tile { elem: d, .. }
+            | IrType::Ptr { elem: d }
+            | IrType::BlockPtr { elem: d, .. } => Some(*d),
+            IrType::Tuple(_) | IrType::Void => None,
         }
     }
 
@@ -114,40 +87,37 @@ impl IrType {
     }
 }
 
-/// Classification of a `@triton.jit` kernel parameter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParamKind {
-    Pointer { elem_hint: DType },
-    Scalar { dtype: DType },
-    Constexpr { default: Option<i64> },
+/// Unique SSA value identifier (`v0`, `v1`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ValueId(pub u32);
+
+impl fmt::Display for ValueId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "v{}", self.0)
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KernelParam {
-    pub name: String,
-    pub kind: ParamKind,
-    pub span: Span,
-}
-
-/// Symbolic affine index atom used during pointer-to-`BlockSpec` and SCEV recovery.
+/// Basis atom in a normalized affine index expression.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AffineAtom {
     ProgramId(u8),
     Arange { start: i64, end: String },
-    Symbol(String),
     LoopIv(String),
+    Symbol(String),
 }
 
+/// Coefficient multiplying an `AffineAtom` (integer constant or product of symbolic stride names).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AffineCoeff {
+    Const(i64),
+    Symbolic(Vec<String>),
+}
+
+/// Normalized affine expression: `sum(coeff_i * atom_i) + const_offset`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AffineExpr {
     pub terms: BTreeMap<AffineAtom, AffineCoeff>,
     pub const_offset: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AffineCoeff {
-    Const(i64),
-    Symbolic(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,17 +131,6 @@ pub enum CmpOp {
 }
 
 impl CmpOp {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CmpOp::Lt => "lt",
-            CmpOp::Le => "le",
-            CmpOp::Gt => "gt",
-            CmpOp::Ge => "ge",
-            CmpOp::Eq => "eq",
-            CmpOp::Ne => "ne",
-        }
-    }
-
     pub fn py_sym(self) -> &'static str {
         match self {
             CmpOp::Lt => "<",
@@ -207,7 +166,7 @@ impl AtomicKind {
     }
 }
 
-/// Explicit SSA carry binding for structured loops (`For` / `While`).
+/// Loop-carried SSA variable binding across structured `For` / `While` regions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarryBinding {
     pub name: String,
@@ -215,7 +174,28 @@ pub struct CarryBinding {
     pub block_arg: ValueId,
 }
 
-/// Core SSA operations in `TileIR` v0.3.
+/// Compilation tier assigned to a kernel after affine/SCEV and hardware analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LoweringTier {
+    /// Static VMEM DMA `BlockSpec`s + native MXU/VPU ops.
+    Tier1NativeMosaic,
+    /// Dynamic HBM refs (`pltpu.MemorySpace.HBM`) or structured `lax.cond`/`lax.while_loop`.
+    Tier2DynamicPallas,
+    /// Serialized `arbitrary` grid updates / XLA fallback for GPU-only atomics.
+    Tier3XlaFallback,
+}
+
+impl LoweringTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            LoweringTier::Tier1NativeMosaic => "Tier 1 (Native TPU Mosaic)",
+            LoweringTier::Tier2DynamicPallas => "Tier 2 (Emulated Dynamic Pallas)",
+            LoweringTier::Tier3XlaFallback => "Tier 3 (XLA Fallback)",
+        }
+    }
+}
+
+/// Typed SSA operation in `TileIR`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     Param(String),
@@ -223,6 +203,7 @@ pub enum Op {
     ConstFloat(f64),
     ConstBool(bool),
 
+    // Grid & index intrinsics
     ProgramId {
         axis: u8,
     },
@@ -231,22 +212,8 @@ pub enum Op {
         end: DimExpr,
     },
     Affine(AffineExpr),
-    ExpandDims {
-        value: ValueId,
-        axis: usize,
-    },
-    BroadcastTo {
-        value: ValueId,
-        shape: Vec<DimExpr>,
-    },
-    Reshape {
-        value: ValueId,
-        shape: Vec<DimExpr>,
-    },
-    Trans {
-        value: ValueId,
-    },
 
+    // Structured block pointers (Triton 2.1+)
     MakeBlockPtr {
         base: ValueId,
         shape: Vec<ValueId>,
@@ -259,6 +226,7 @@ pub enum Op {
         offsets: Vec<ValueId>,
     },
 
+    // Memory operations
     Load {
         ptr: ValueId,
         mask: Option<ValueId>,
@@ -276,6 +244,43 @@ pub enum Op {
         mask: Option<ValueId>,
     },
 
+    // Shape & layout manipulation
+    ExpandDims {
+        value: ValueId,
+        axis: usize,
+    },
+    BroadcastTo {
+        value: ValueId,
+        shape: Vec<DimExpr>,
+    },
+    Reshape {
+        value: ValueId,
+        shape: Vec<DimExpr>,
+    },
+    Trans {
+        value: ValueId,
+    },
+    Permute {
+        value: ValueId,
+        dims: Vec<usize>,
+    },
+    Join {
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    Split {
+        value: ValueId,
+    },
+    ExtractTuple {
+        source: ValueId,
+        index: usize,
+    },
+    Interleave {
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+
+    // Arithmetic & bitwise
     Add(ValueId, ValueId),
     Sub(ValueId, ValueId),
     Mul(ValueId, ValueId),
@@ -286,14 +291,15 @@ pub enum Op {
     BitOr(ValueId, ValueId),
     Maximum(ValueId, ValueId),
     Minimum(ValueId, ValueId),
+    Neg(ValueId),
+    Not(ValueId),
     Cmp {
         op: CmpOp,
         lhs: ValueId,
         rhs: ValueId,
     },
 
-    Neg(ValueId),
-    Not(ValueId),
+    // Unary math & casts
     Abs(ValueId),
     Exp(ValueId),
     Exp2(ValueId),
@@ -317,17 +323,18 @@ pub enum Op {
         y: ValueId,
     },
 
+    // Reductions & scans
+    Sum {
+        value: ValueId,
+        axis: Option<usize>,
+        keep_dims: bool,
+    },
     Max {
         value: ValueId,
         axis: Option<usize>,
         keep_dims: bool,
     },
     Min {
-        value: ValueId,
-        axis: Option<usize>,
-        keep_dims: bool,
-    },
-    Sum {
         value: ValueId,
         axis: Option<usize>,
         keep_dims: bool,
@@ -344,6 +351,8 @@ pub enum Op {
         value: ValueId,
         axis: usize,
     },
+
+    // Matrix multiply & tensor constructors
     Dot {
         lhs: ValueId,
         rhs: ValueId,
@@ -359,7 +368,7 @@ pub enum Op {
         dtype: DType,
     },
 
-    /// Structured counted loop with explicit SSA loop-carried state (Phi / yield).
+    // Structured control flow (MLIR SCF-style regions with explicit SSA carries)
     For {
         iv: ValueId,
         iv_name: String,
@@ -370,7 +379,6 @@ pub enum Op {
         body: Vec<Inst>,
         yielded: Vec<ValueId>,
     },
-    /// Structured runtime conditional with explicit SSA yielded values (Tier 2 `lax.cond`).
     If {
         cond: ValueId,
         carry_names: Vec<String>,
@@ -379,7 +387,6 @@ pub enum Op {
         else_body: Vec<Inst>,
         else_yield: Vec<ValueId>,
     },
-    /// Structured data-dependent while loop with explicit SSA carries (Tier 2 `lax.while_loop`).
     While {
         carries: Vec<CarryBinding>,
         cond_body: Vec<Inst>,
@@ -387,14 +394,12 @@ pub enum Op {
         body: Vec<Inst>,
         yielded: Vec<ValueId>,
     },
-    /// Extracts the `index`-th yielded SSA value produced by a `For`, `If`, or `While` region.
     ExtractCarry {
         source: ValueId,
         index: usize,
     },
 }
 
-/// A single typed SSA instruction with source span.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inst {
     pub id: ValueId,
@@ -403,7 +408,20 @@ pub struct Inst {
     pub span: Span,
 }
 
-/// A lowered `@triton.jit` kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamKind {
+    Pointer { elem_hint: DType },
+    Scalar { dtype: DType },
+    Constexpr { default: Option<i64> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelParam {
+    pub name: String,
+    pub kind: ParamKind,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Kernel {
     pub name: String,
@@ -412,7 +430,6 @@ pub struct Kernel {
     pub span: Span,
 }
 
-/// Top-level compilation unit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub kernels: Vec<Kernel>,

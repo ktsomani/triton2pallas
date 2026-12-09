@@ -1,5 +1,5 @@
 use crate::ir::{DimExpr, Inst, Kernel, Op, ParamKind, ValueId};
-use crate::passes::affine_recovery::{AffineRecoveryResult, BlockSpec, RefRole};
+use crate::passes::affine_recovery::{AffineRecoveryResult, BlockSpec, MemorySpace, RefRole};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -18,6 +18,11 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
         .collect();
     let in_names: Vec<&str> = in_specs.iter().map(|s| s.param_name.as_str()).collect();
     let has_dot = contains_dot(&kernel.body);
+    let has_exp = contains_exp(&kernel.body);
+    let has_hbm = recovery
+        .specs
+        .iter()
+        .any(|s| s.memory_space == MemorySpace::Hbm);
 
     writeln!(out).unwrap();
     writeln!(
@@ -29,16 +34,19 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
     writeln!(out, "    key = jax.random.PRNGKey(0)").unwrap();
 
     for (idx, spec) in in_specs.iter().enumerate() {
-        let shape =
-            if spec.block_shape.len() == 2 && matches!(spec.block_shape[0], DimExpr::Const(1)) {
-                "(8, 128)"
-            } else if spec.block_shape.len() == 2 {
-                "(256, 256)"
-            } else if spec.grid_axes.is_empty() {
-                "(128,)"
-            } else {
-                "(1024,)"
-            };
+        let shape = if spec.block_shape.len() == 2 && recovery.retiled_rows.is_some() {
+            "(64, 128)"
+        } else if spec.block_shape.len() == 2 && matches!(spec.block_shape[0], DimExpr::Const(1)) {
+            "(8, 128)"
+        } else if spec.block_shape.len() == 2 && has_hbm {
+            "(512, 128)"
+        } else if spec.block_shape.len() == 2 {
+            "(256, 256)"
+        } else if spec.grid_axes.is_empty() {
+            "(128,)"
+        } else {
+            "(1024,)"
+        };
         writeln!(
             out,
             "    {} = jax.random.normal(jax.random.fold_in(key, {idx}), {shape}, dtype=jnp.float32)",
@@ -55,7 +63,27 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
     )
     .unwrap();
 
-    if has_dot {
+    if has_dot && has_exp && in_names.len() >= 3 {
+        let q = in_names[0];
+        let k = in_names[1];
+        let v = in_names[2];
+        writeln!(
+            out,
+            "    _scores = jnp.matmul({q}, jnp.swapaxes({k}, -1, -2))"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    _scores = _scores - jnp.max(_scores, axis=-1, keepdims=True)"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    _probs = jnp.exp(_scores) / jnp.sum(jnp.exp(_scores), axis=-1, keepdims=True)"
+        )
+        .unwrap();
+        writeln!(out, "    ref_out = jnp.matmul(_probs, {v})").unwrap();
+    } else if has_dot {
         let a = in_names.first().copied().unwrap_or("a_ptr");
         let b = in_names.get(1).copied().unwrap_or("b_ptr");
         writeln!(out, "    ref_out = jnp.matmul({a}, {b})").unwrap();
@@ -111,6 +139,19 @@ fn contains_dot(insts: &[Inst]) -> bool {
     })
 }
 
+fn contains_exp(insts: &[Inst]) -> bool {
+    insts.iter().any(|i| match &i.op {
+        Op::Exp(_) | Op::Exp2(_) => true,
+        Op::For { body, .. } | Op::While { body, .. } => contains_exp(body),
+        Op::If {
+            then_body,
+            else_body,
+            ..
+        } => contains_exp(then_body) || contains_exp(else_body),
+        _ => false,
+    })
+}
+
 fn emit_ir_reference(
     out: &mut String,
     kernel: &Kernel,
@@ -152,7 +193,25 @@ fn emit_ir_reference(
     for p in &kernel.params {
         match p.kind {
             ParamKind::Scalar { .. } => {
-                let val = if p.name == "eps" { "1e-5" } else { "0" };
+                let is_len = matches!(
+                    p.name.to_ascii_lowercase().as_str(),
+                    "n_elements"
+                        | "num_elements"
+                        | "n_cols"
+                        | "n_rows"
+                        | "n_ctx"
+                        | "seq_len"
+                        | "seqlen"
+                        | "size"
+                        | "len"
+                );
+                let val = if p.name == "eps" {
+                    "1e-5"
+                } else if is_len {
+                    "1024"
+                } else {
+                    "0"
+                };
                 writeln!(out, "    _ref_{} = {val}", p.name).unwrap();
             }
             ParamKind::Constexpr { default } => {
@@ -397,6 +456,49 @@ fn emit_ir_reference(
                     inst.id.0, value.0
                 )
                 .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Permute { value, dims } if defined.contains(value) => {
+                let d_str: Vec<String> = dims.iter().map(ToString::to_string).collect();
+                writeln!(
+                    out,
+                    "    _r{} = jnp.transpose(_r{}, ({},))",
+                    inst.id.0,
+                    value.0,
+                    d_str.join(", ")
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Join { lhs, rhs } if defined.contains(lhs) && defined.contains(rhs) => {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.stack([_r{}, _r{}], axis=-1)",
+                    inst.id.0, lhs.0, rhs.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Split { value } if defined.contains(value) => {
+                writeln!(
+                    out,
+                    "    _r{} = (_r{}[..., 0], _r{}[..., 1])",
+                    inst.id.0, value.0, value.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::ExtractTuple { source, index } if defined.contains(source) => {
+                writeln!(out, "    _r{} = _r{}[{index}]", inst.id.0, source.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Interleave { lhs, rhs } if defined.contains(lhs) && defined.contains(rhs) => {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.reshape(jnp.stack([_r{}, _r{}], axis=-1), _r{}.shape[:-1] + (_r{}.shape[-1] * 2,))",
+                    inst.id.0, lhs.0, rhs.0, lhs.0, lhs.0
+                )
+                    .unwrap();
                 defined.insert(inst.id);
             }
             _ => {}

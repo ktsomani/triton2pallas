@@ -35,19 +35,38 @@ pub fn lower_source(
         }
     };
 
-    let mut kernels = Vec::new();
+    let mut jit_funcs: Vec<&ast::StmtFunctionDef> = Vec::new();
+    let mut helpers: HashMap<String, ast::StmtFunctionDef> = HashMap::new();
+
     for stmt in &stmts {
         if let ast::Stmt::FunctionDef(func) = stmt {
             if has_triton_jit_decorator(&func.decorator_list) {
-                kernels.push(lower_kernel(func, constexpr_overrides)?);
+                jit_funcs.push(func);
+                if is_device_helper_func(&func.body) {
+                    helpers.insert(func.name.to_string(), func.clone());
+                }
             }
         }
     }
 
-    if kernels.is_empty() {
+    if jit_funcs.is_empty() {
         return Err(Diagnostic::NoTritonKernel {
             span: Span::new(0, source.len().min(1)),
         });
+    }
+
+    let entry_funcs: Vec<&ast::StmtFunctionDef> = if jit_funcs.len() > helpers.len() {
+        jit_funcs
+            .into_iter()
+            .filter(|f| !helpers.contains_key(f.name.as_str()))
+            .collect()
+    } else {
+        jit_funcs
+    };
+
+    let mut kernels = Vec::new();
+    for func in entry_funcs {
+        kernels.push(lower_kernel(func, &helpers, constexpr_overrides)?);
     }
 
     Ok(Module { kernels })
@@ -62,6 +81,39 @@ fn has_triton_jit_decorator(decorators: &[ast::Expr]) -> bool {
         ast::Expr::Call(call) => has_triton_jit_decorator(&[*call.func.clone()]),
         _ => false,
     })
+}
+
+fn is_device_helper_func(stmts: &[ast::Stmt]) -> bool {
+    fn scan(stmts: &[ast::Stmt], has_return_val: &mut bool, has_side_effect: &mut bool) {
+        for s in stmts {
+            match s {
+                ast::Stmt::Return(r) if r.value.is_some() => *has_return_val = true,
+                ast::Stmt::Expr(e) => {
+                    if let ast::Expr::Call(c) = e.value.as_ref() {
+                        let name = match c.func.as_ref() {
+                            ast::Expr::Attribute(a) => a.attr.as_str(),
+                            ast::Expr::Name(n) => n.id.as_str(),
+                            _ => "",
+                        };
+                        if name == "store" || name.starts_with("atomic_") {
+                            *has_side_effect = true;
+                        }
+                    }
+                }
+                ast::Stmt::For(f) => scan(&f.body, has_return_val, has_side_effect),
+                ast::Stmt::If(i) => {
+                    scan(&i.body, has_return_val, has_side_effect);
+                    scan(&i.orelse, has_return_val, has_side_effect);
+                }
+                ast::Stmt::While(w) => scan(&w.body, has_return_val, has_side_effect),
+                _ => {}
+            }
+        }
+    }
+    let mut has_ret = false;
+    let mut has_eff = false;
+    scan(stmts, &mut has_ret, &mut has_eff);
+    has_ret && !has_eff
 }
 
 fn is_constexpr_annotation(ann: &ast::Expr) -> bool {
@@ -81,10 +133,17 @@ struct Lowerer {
     constexpr_params: HashSet<String>,
     /// Known compile-time integer/boolean values for `tl.constexpr` partial evaluation.
     constexpr_vals: HashMap<String, i64>,
+    /// `@triton.jit` helper definitions in the same module available for compile-time inlining.
+    helpers: HashMap<String, ast::StmtFunctionDef>,
+    call_stack: Vec<String>,
+    /// Multi-value SSA bindings for tuple returns (`a, b = helper(...)` or `a, b = tl.split(x)`).
+    tuple_values: HashMap<ValueId, Vec<ValueId>>,
+    /// Return value captured while inlining a `@triton.jit` helper function.
+    inlined_return: Option<ValueId>,
 }
 
 impl Lowerer {
-    fn new() -> Self {
+    fn new(helpers: HashMap<String, ast::StmtFunctionDef>) -> Self {
         Self {
             next_id: 0,
             insts: Vec::new(),
@@ -93,6 +152,10 @@ impl Lowerer {
             ptr_params: HashSet::new(),
             constexpr_params: HashSet::new(),
             constexpr_vals: HashMap::new(),
+            helpers,
+            call_stack: Vec::new(),
+            tuple_values: HashMap::new(),
+            inlined_return: None,
         }
     }
 
@@ -206,6 +269,9 @@ impl Lowerer {
     }
 
     fn lower_stmt(&mut self, stmt: &ast::Stmt) -> Result<(), Diagnostic> {
+        if self.inlined_return.is_some() {
+            return Ok(());
+        }
         match stmt {
             ast::Stmt::Assign(assign) => {
                 if assign.targets.len() != 1 {
@@ -226,6 +292,40 @@ impl Lowerer {
                             self.constexpr_vals.remove(&var);
                         }
                         self.env.insert(var, val);
+                        Ok(())
+                    }
+                    ast::Expr::Tuple(tup) => {
+                        let elems = self.tuple_values.get(&val).cloned().ok_or_else(|| {
+                            Diagnostic::UnsupportedConstruct {
+                                construct: "tuple unpacking".into(),
+                                reason: "RHS does not produce a fixed-arity tuple (e.g. `tl.split` or helper tuple return)".into(),
+                                span: span_of(assign),
+                            }
+                        })?;
+                        if elems.len() != tup.elts.len() {
+                            return Err(Diagnostic::UnsupportedConstruct {
+                                construct: "tuple unpacking".into(),
+                                reason: format!(
+                                    "Expected {} values to unpack, got {}",
+                                    tup.elts.len(),
+                                    elems.len()
+                                ),
+                                span: span_of(assign),
+                            });
+                        }
+                        for (target_expr, elem_id) in tup.elts.iter().zip(elems.into_iter()) {
+                            let ast::Expr::Name(n) = target_expr else {
+                                return Err(Diagnostic::UnsupportedConstruct {
+                                    construct: "nested tuple unpacking".into(),
+                                    reason: "Tuple unpacking targets must be local variable names"
+                                        .into(),
+                                    span: span_of(target_expr),
+                                });
+                            };
+                            let var = n.id.to_string();
+                            self.constexpr_vals.remove(&var);
+                            self.env.insert(var, elem_id);
+                        }
                         Ok(())
                     }
                     other => Err(Diagnostic::UnsupportedConstruct {
@@ -276,7 +376,14 @@ impl Lowerer {
             ast::Stmt::For(for_stmt) => self.lower_for(for_stmt),
             ast::Stmt::If(if_stmt) => self.lower_if(if_stmt),
             ast::Stmt::While(while_stmt) => self.lower_while(while_stmt),
-            ast::Stmt::Pass(_) | ast::Stmt::Return(_) => Ok(()),
+            ast::Stmt::Return(ret_stmt) => {
+                if let Some(val_expr) = &ret_stmt.value {
+                    let val = self.lower_expr(val_expr)?;
+                    self.inlined_return = Some(val);
+                }
+                Ok(())
+            }
+            ast::Stmt::Pass(_) => Ok(()),
             other => Err(Diagnostic::UnsupportedConstruct {
                 construct: format!("{other:?}")
                     .split('(')
@@ -585,6 +692,18 @@ impl Lowerer {
                         span,
                     })
             }
+            ast::Expr::Tuple(tup) => {
+                let mut elems = Vec::with_capacity(tup.elts.len());
+                let mut elem_tys = Vec::with_capacity(tup.elts.len());
+                for el in &tup.elts {
+                    let vid = self.lower_expr(el)?;
+                    elem_tys.push(self.ty_of(vid));
+                    elems.push(vid);
+                }
+                let tup_id = self.fresh_id(IrType::Tuple(elem_tys));
+                self.tuple_values.insert(tup_id, elems);
+                Ok(tup_id)
+            }
             ast::Expr::Constant(c) => match &c.value {
                 ast::Constant::Int(n) => {
                     let v = n.to_string().parse::<i64>().map_err(|_| {
@@ -697,7 +816,6 @@ impl Lowerer {
             }
             ast::Expr::Call(call) => self.lower_call(call),
             ast::Expr::IfExp(if_exp) => {
-                // Inline ternary `a if cond else b` -> constexpr fold or `tl.where`.
                 if let Some(c) = self.eval_constexpr_bool(&if_exp.test) {
                     return if c {
                         self.lower_expr(&if_exp.body)
@@ -755,6 +873,124 @@ impl Lowerer {
         Ok(self.emit(result_ty, ir_op, span))
     }
 
+    fn inline_helper_call(
+        &mut self,
+        helper_name: &str,
+        call: &ast::ExprCall,
+        span: Span,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.call_stack.iter().any(|n| n == helper_name) {
+            return Err(Diagnostic::UnsupportedConstruct {
+                construct: format!("recursive @triton.jit call `{helper_name}`"),
+                reason: "Recursive device functions cannot be statically inlined into TileIR"
+                    .into(),
+                span,
+            });
+        }
+
+        let helper_func = self.helpers.get(helper_name).cloned().ok_or_else(|| {
+            Diagnostic::UndefinedVariable {
+                name: helper_name.to_string(),
+                span,
+            }
+        })?;
+
+        let mut pos_vals = Vec::with_capacity(call.args.len());
+        let mut pos_consts = Vec::with_capacity(call.args.len());
+        for arg in &call.args {
+            pos_consts.push(self.eval_constexpr_int(arg));
+            pos_vals.push(self.lower_expr(arg)?);
+        }
+
+        let mut kw_vals: HashMap<String, (ValueId, Option<i64>)> = HashMap::new();
+        for kw in &call.keywords {
+            if let Some(id) = &kw.arg {
+                let c = self.eval_constexpr_int(&kw.value);
+                let v = self.lower_expr(&kw.value)?;
+                kw_vals.insert(id.to_string(), (v, c));
+            }
+        }
+
+        let saved_env = self.env.clone();
+        let saved_consts = self.constexpr_vals.clone();
+        let saved_const_params = self.constexpr_params.clone();
+        let saved_ret = self.inlined_return.take();
+
+        self.env.clear();
+        self.constexpr_vals.clear();
+        self.constexpr_params.clear();
+        self.call_stack.push(helper_name.to_string());
+
+        for (idx, param) in helper_func.args.args.iter().enumerate() {
+            let pname = param.def.arg.to_string();
+            let is_ce = param
+                .def
+                .annotation
+                .as_deref()
+                .is_some_and(is_constexpr_annotation);
+
+            if let Some(&val_id) = pos_vals.get(idx) {
+                self.env.insert(pname.clone(), val_id);
+                if let Some(c) = pos_consts[idx] {
+                    self.constexpr_vals.insert(pname.clone(), c);
+                }
+            } else if let Some((val_id, c_opt)) = kw_vals.get(&pname) {
+                self.env.insert(pname.clone(), *val_id);
+                if let Some(c) = c_opt {
+                    self.constexpr_vals.insert(pname.clone(), *c);
+                }
+            } else if let Some(def_expr) = &param.default {
+                if let Some(c) = self.eval_constexpr_int(def_expr) {
+                    self.constexpr_vals.insert(pname.clone(), c);
+                }
+                let def_id = self.lower_expr(def_expr)?;
+                self.env.insert(pname.clone(), def_id);
+            } else {
+                self.call_stack.pop();
+                self.env = saved_env;
+                self.constexpr_vals = saved_consts;
+                self.constexpr_params = saved_const_params;
+                self.inlined_return = saved_ret;
+                return Err(Diagnostic::UnsupportedConstruct {
+                    construct: format!("{helper_name}(...)"),
+                    reason: format!("Missing required argument `{pname}` in helper call"),
+                    span,
+                });
+            }
+
+            if is_ce {
+                self.constexpr_params.insert(pname);
+            }
+        }
+
+        for stmt in &helper_func.body {
+            if let Err(e) = self.lower_stmt(stmt) {
+                self.call_stack.pop();
+                self.env = saved_env;
+                self.constexpr_vals = saved_consts;
+                self.constexpr_params = saved_const_params;
+                self.inlined_return = saved_ret;
+                return Err(e);
+            }
+            if self.inlined_return.is_some() {
+                break;
+            }
+        }
+
+        let ret_id = self.inlined_return.take();
+        self.call_stack.pop();
+        self.env = saved_env;
+        self.constexpr_vals = saved_consts;
+        self.constexpr_params = saved_const_params;
+        self.inlined_return = saved_ret;
+
+        ret_id.ok_or_else(|| Diagnostic::UnsupportedConstruct {
+            construct: format!("{helper_name}(...)"),
+            reason: "Inlined @triton.jit helper function did not return a value".into(),
+            span,
+        })
+    }
+
     fn lower_call(&mut self, call: &ast::ExprCall) -> Result<ValueId, Diagnostic> {
         let span = span_of(call);
 
@@ -777,13 +1013,21 @@ impl Lowerer {
             }
         }
 
+        // Inline same-module `@triton.jit` helper function calls.
+        if let ast::Expr::Name(n) = call.func.as_ref() {
+            let fn_name = n.id.as_str();
+            if self.helpers.contains_key(fn_name) {
+                return self.inline_helper_call(fn_name, call, span);
+            }
+        }
+
         let tl_fn = match call.func.as_ref() {
             ast::Expr::Attribute(attr) => attr.attr.as_str(),
             ast::Expr::Name(n) => n.id.as_str(),
             _ => {
                 return Err(Diagnostic::UnsupportedConstruct {
                     construct: "indirect call".into(),
-                    reason: "Only direct `tl.*` calls are supported".into(),
+                    reason: "Only direct `tl.*` or `@triton.jit` helper calls are supported".into(),
                     span,
                 })
             }
@@ -1057,6 +1301,131 @@ impl Lowerer {
                 };
                 Ok(self.emit(ty, Op::Trans { value }, span))
             }
+            "permute" => {
+                if call.args.len() < 2 {
+                    return Err(Diagnostic::UnsupportedConstruct {
+                        construct: "tl.permute".into(),
+                        reason: "tl.permute requires (input, dims)".into(),
+                        span,
+                    });
+                }
+                let value = self.lower_expr(&call.args[0])?;
+                let dims = if call.args.len() == 2 {
+                    parse_usize_tuple(&call.args[1], span)?
+                } else {
+                    call.args[1..]
+                        .iter()
+                        .map(|e| {
+                            self.eval_constexpr_int(e)
+                                .map(|v| v as usize)
+                                .ok_or_else(|| Diagnostic::UnsupportedConstruct {
+                                    construct: "tl.permute".into(),
+                                    reason: "Permutation axes must be integer constants".into(),
+                                    span,
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let ty = match self.ty_of(value) {
+                    IrType::Tile { elem, shape } if shape.len() == dims.len() => {
+                        let next_shape = dims.iter().map(|&d| shape[d].clone()).collect();
+                        IrType::Tile {
+                            elem,
+                            shape: next_shape,
+                        }
+                    }
+                    other => other,
+                };
+                Ok(self.emit(ty, Op::Permute { value, dims }, span))
+            }
+            "join" => {
+                if call.args.len() < 2 {
+                    return Err(Diagnostic::UnsupportedConstruct {
+                        construct: "tl.join".into(),
+                        reason: "tl.join requires (lhs, rhs)".into(),
+                        span,
+                    });
+                }
+                let lhs = self.lower_expr(&call.args[0])?;
+                let rhs = self.lower_expr(&call.args[1])?;
+                let ty = match self.ty_of(lhs) {
+                    IrType::Tile { elem, mut shape } => {
+                        shape.push(DimExpr::Const(2));
+                        IrType::Tile { elem, shape }
+                    }
+                    IrType::Scalar(elem) => IrType::Tile {
+                        elem,
+                        shape: vec![DimExpr::Const(2)],
+                    },
+                    other => other,
+                };
+                Ok(self.emit(ty, Op::Join { lhs, rhs }, span))
+            }
+            "split" => {
+                let arg = call
+                    .args
+                    .first()
+                    .ok_or_else(|| Diagnostic::UnsupportedConstruct {
+                        construct: "tl.split".into(),
+                        reason: "tl.split requires 1 tensor argument".into(),
+                        span,
+                    })?;
+                let value = self.lower_expr(arg)?;
+                let half_ty = match self.ty_of(value) {
+                    IrType::Tile { elem, mut shape } => {
+                        shape.pop();
+                        if shape.is_empty() {
+                            IrType::Scalar(elem)
+                        } else {
+                            IrType::Tile { elem, shape }
+                        }
+                    }
+                    other => other,
+                };
+                let tuple_ty = IrType::Tuple(vec![half_ty.clone(), half_ty.clone()]);
+                let split_id = self.emit(tuple_ty, Op::Split { value }, span);
+                let first = self.emit(
+                    half_ty.clone(),
+                    Op::ExtractTuple {
+                        source: split_id,
+                        index: 0,
+                    },
+                    span,
+                );
+                let second = self.emit(
+                    half_ty,
+                    Op::ExtractTuple {
+                        source: split_id,
+                        index: 1,
+                    },
+                    span,
+                );
+                self.tuple_values.insert(split_id, vec![first, second]);
+                Ok(split_id)
+            }
+            "interleave" => {
+                if call.args.len() < 2 {
+                    return Err(Diagnostic::UnsupportedConstruct {
+                        construct: "tl.interleave".into(),
+                        reason: "tl.interleave requires (lhs, rhs)".into(),
+                        span,
+                    });
+                }
+                let lhs = self.lower_expr(&call.args[0])?;
+                let rhs = self.lower_expr(&call.args[1])?;
+                let ty = match self.ty_of(lhs) {
+                    IrType::Tile { elem, mut shape } => {
+                        if let Some(last) = shape.last_mut() {
+                            if let DimExpr::Const(n) = last {
+                                *n *= 2;
+                            }
+                        }
+                        IrType::Tile { elem, shape }
+                    }
+                    other => other,
+                };
+                Ok(self.emit(ty, Op::Interleave { lhs, rhs }, span))
+            }
             "broadcast_to" | "reshape" => {
                 if call.args.len() < 2 {
                     return Err(Diagnostic::UnsupportedConstruct {
@@ -1246,7 +1615,6 @@ impl Lowerer {
                 }
             }
             ast::Expr::BinOp(b) if matches!(b.op, ast::Operator::Add | ast::Operator::Sub) => {
-                // Never recurse into multiplicative stride terms like `row * x_stride` or `offs * N`.
                 if expr_has_ptr_suffix(&b.right) {
                     self.mark_base_pointer_param(&b.right);
                 } else {
@@ -1270,9 +1638,10 @@ fn expr_has_ptr_suffix(expr: &ast::Expr) -> bool {
 
 fn lower_kernel(
     func: &ast::StmtFunctionDef,
+    helpers: &HashMap<String, ast::StmtFunctionDef>,
     constexpr_overrides: &HashMap<String, i64>,
 ) -> Result<Kernel, Diagnostic> {
-    let mut lowerer = Lowerer::new();
+    let mut lowerer = Lowerer::new(helpers.clone());
     let mut params = Vec::new();
 
     for arg_with_default in &func.args.args {
@@ -1351,8 +1720,18 @@ fn collect_assigned_vars(stmts: &[ast::Stmt], out: &mut BTreeSet<String>) {
         match stmt {
             ast::Stmt::Assign(a) => {
                 for t in &a.targets {
-                    if let ast::Expr::Name(n) = t {
-                        out.insert(n.id.to_string());
+                    match t {
+                        ast::Expr::Name(n) => {
+                            out.insert(n.id.to_string());
+                        }
+                        ast::Expr::Tuple(tup) => {
+                            for el in &tup.elts {
+                                if let ast::Expr::Name(n) = el {
+                                    out.insert(n.id.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1389,6 +1768,45 @@ fn lower_tuple_values(
         ast::Expr::List(l) => l.elts.iter().map(|el| lowerer.lower_expr(el)).collect(),
         single => Ok(vec![lowerer.lower_expr(single)?]),
     }
+}
+
+fn parse_usize_tuple(expr: &ast::Expr, span: Span) -> Result<Vec<usize>, Diagnostic> {
+    let elts = match expr {
+        ast::Expr::Tuple(t) => t.elts.as_slice(),
+        ast::Expr::List(l) => l.elts.as_slice(),
+        _ => {
+            return Err(Diagnostic::UnsupportedConstruct {
+                construct: "axis tuple".into(),
+                reason: "Expected a tuple of integer axes".into(),
+                span,
+            })
+        }
+    };
+    elts.iter()
+        .map(|e| match e {
+            ast::Expr::Constant(c) => {
+                match &c.value {
+                    ast::Constant::Int(n) => n.to_string().parse::<usize>().map_err(|_| {
+                        Diagnostic::UnsupportedConstruct {
+                            construct: "axis".into(),
+                            reason: "Invalid axis index".into(),
+                            span,
+                        }
+                    }),
+                    _ => Err(Diagnostic::UnsupportedConstruct {
+                        construct: "axis".into(),
+                        reason: "Axis must be an integer literal".into(),
+                        span,
+                    }),
+                }
+            }
+            _ => Err(Diagnostic::UnsupportedConstruct {
+                construct: "axis".into(),
+                reason: "Axis must be an integer literal".into(),
+                span,
+            }),
+        })
+        .collect()
 }
 
 fn parse_dim_expr(expr: &ast::Expr, span: Span) -> Result<DimExpr, Diagnostic> {
@@ -1507,6 +1925,7 @@ fn replace_dtype(ty: &IrType, new_dt: DType) -> IrType {
             elem: new_dt,
             shape: shape.clone(),
         },
+        IrType::Tuple(elems) => IrType::Tuple(elems.clone()),
         IrType::Void => IrType::Void,
     }
 }
@@ -1557,6 +1976,7 @@ fn reduced_type(ty: &IrType, axis: Option<usize>, keep_dims: bool) -> IrType {
         _ => IrType::Scalar(elem),
     }
 }
+
 fn broadcast_type(lhs: &IrType, rhs: &IrType, force_elem: Option<DType>) -> IrType {
     let elem = force_elem.unwrap_or_else(|| {
         let l = lhs.dtype().unwrap_or(DType::F32);
@@ -1629,6 +2049,37 @@ def causal_test(x_ptr, out_ptr, IS_CAUSAL: tl.constexpr = 1, BLOCK_SIZE: tl.cons
         assert!(body.iter().any(|i| matches!(i.op, Op::Exp(_))));
         assert!(!body.iter().any(|i| matches!(i.op, Op::Sin(_))));
         assert!(!body.iter().any(|i| matches!(i.op, Op::If { .. })));
+    }
+
+    #[test]
+    fn inlines_triton_jit_helpers_with_tuple_returns_and_constexpr() {
+        let src = r#"
+@triton.jit
+def silu_helper(x, SCALE: tl.constexpr = 1):
+    if SCALE:
+        return x * tl.sigmoid(x)
+    return x
+
+@triton.jit
+def rotate_pair(e, o, c, s):
+    return e * c - o * s, e * s + o * c
+
+@triton.jit
+def fused_kernel(x_ptr, y_ptr, out_ptr, BLOCK_SIZE: tl.constexpr = 128):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    x = silu_helper(tl.load(x_ptr + offs))
+    y = tl.load(y_ptr + offs)
+    a, b = rotate_pair(x, y, 0.5, 0.5)
+    tl.store(out_ptr + offs, a + b)
+"#;
+        let module = lower_source(src, "helpers.py", &HashMap::new()).unwrap();
+        assert_eq!(module.kernels.len(), 1);
+        assert_eq!(module.kernels[0].name, "fused_kernel");
+        assert!(module.kernels[0]
+            .body
+            .iter()
+            .any(|i| matches!(i.op, Op::Sigmoid(_))));
     }
 
     #[test]
