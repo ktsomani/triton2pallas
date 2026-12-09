@@ -1,71 +1,109 @@
 # triton2pallas
 
-Compile a subset of Triton kernels to readable JAX/Pallas Python for Google Cloud TPUs. The Rust CLI recovers tiled memory accesses, audits them against TPU constraints, and emits a Python module with an optional CPU verification harness.
+A deterministic Rust compiler and static TPU hardware verifier that lowers `@triton.jit` kernels into runnable **JAX/Pallas TPU Mosaic** modules.
 
-## Quick start
+Instead of blindly translating GPU code or relying on LLM guesswork, `triton2pallas` parses Python Triton kernels into a typed SSA IR (`TileIR`), recovers affine and loop-carried `BlockSpec`s, audits Cloud TPU VMEM and `8×128` vector register alignment before touching silicon, and emits verified `pl.pallas_call` modules.
 
-You need a stable Rust toolchain and Python with JAX installed. The compiler parses Triton source directly, so compiling the examples requires no Triton installation.
-
-```sh
-cargo build --release
-python -m pip install jax
-cargo run --release -- compile examples/01_vector_add.py --verify --out target/vector_add_pallas.py
-python target/vector_add_pallas.py
-```
-
-The compiler prints the recovered block shapes and index maps, grid dimension semantics, estimated peak VMEM, and any alignment warnings. The generated harness compares the Pallas result with a JAX reference. For vector addition, expect a line like this.
+## Architecture
 
 ```text
-[vector_add_kernel] PASS | max_abs_err=0.000e+00
+@triton.jit (.py)
+   │
+   ▼  rustpython-parser + tl.constexpr Partial Evaluation
+Typed SSA TileIR (Structured For / If / While Regions)
+   │
+   ▼  Affine + SCEV Loop Pointer Recurrence Pass
+BlockSpec Synthesis (Mixed-Rank, tl.make_block_ptr, tl.advance)
+   │
+   ▼  Static TPU Hardware Audit (v5e / v5p / v6e)
+VMEM Live-Range Budget • 8×128 Alignment • 3-Tier Classification
+   │
+   ▼  JAX / Pallas Codegen + IR-Driven Verification Harness
+Runnable pl.pallas_call (.py) + interpret=True Parity Check
 ```
 
-## What the compiler does
+### Three-Pillar Compiler Design
+1. **`tl.constexpr` Partial Evaluation:** Evaluates compile-time constants and prunes dead `if CONSTEXPR:` branches (such as `IS_CAUSAL`, `CAST_F32`, or Gemma `OFFSET` flags) before IR emission so kernels stay in Tier 1 Native Mosaic.
+2. **SCEV Loop Pointer Recurrence:** Tracks in-place pointer advancement across `for` loops (`a_ptrs += BLOCK_K`, `b_ptrs += BLOCK_K * N`, and `tl.make_block_ptr` / `tl.advance`) and lifts matmul K-loops into 3D Pallas grids with explicit `("parallel", "parallel", "arbitrary")` semantics.
+3. **Structured SSA Regions:** Represents mutable loop accumulators and control flow via explicit SSA carry/yield bindings (`Op::For`, `Op::If`, `Op::While`), lowering cleanly into purely functional JAX primitives (`jax.lax.fori_loop`, `jax.lax.cond`, `jax.lax.while_loop`).
 
-```mermaid
-flowchart LR
-    A["Triton Python"] --> B["Typed TileIR"]
-    B --> C["Affine access recovery"]
-    C --> D["TPU constraint audit"]
-    D --> E["JAX/Pallas Python"]
+## 3-Tier Lowering Model
+
+`triton2pallas` classifies every kernel by how cleanly its memory access patterns and control flow map to TPU hardware—and warns explicitly on any downgrade:
+
+| Tier | Target Execution | Lowered Constructs |
+| :--- | :--- | :--- |
+| **Tier 1 — Native TPU Mosaic** | Static VMEM DMA (`BlockSpec`), MXU `jnp.dot`, VPU elementwise & reductions | Affine pointer math, mixed-rank inputs (2D + 1D), SCEV pointer loops, `tl.make_block_ptr`/`tl.advance`, folded `tl.constexpr` branches |
+| **Tier 2 — Emulated Dynamic Pallas** | `pltpu.MemorySpace.HBM` refs + structured JAX control flow | Indirect gathers (`x_ptr + loaded_idx`), runtime `if`/`else` (`lax.cond`), data-dependent `while` (`lax.while_loop`) |
+| **Tier 3 — XLA Fallback** | Serialized `arbitrary` grid updates | GPU-only atomics (`tl.atomic_add`, `atomic_max`, `atomic_min`, `atomic_xchg`) |
+| **Hard Rejection** | Compile-time error (`E003` / `E201` / `E101`) | Raw NVIDIA PTX (`tl.inline_asm_elementwise`), VMEM budget overflow, or non-affine accesses under `--strict-mosaic` |
+
+## Static Hardware Audit Example
+
+GPU kernels like Liger-Kernel's RMSNorm assign **1 row per Triton program** (`row_idx = tl.program_id(0)`). On a TPU's `8×128` vector register unit (VPU), a `(1, 128)` tile leaves 7 of 8 sublanes empty. `triton2pallas` catches that geometry mismatch at compile time with source spans:
+
+```text
+[W202] Warning: TPU 8x128 alignment warning on `x_ptr[dim 0] (1)` (size 1): 87.5% padding waste
+    ╭─[examples/11_liger_rmsnorm_constexpr.py:22:9]
+    │
+ 22 │     x = tl.load(x_row_ptr + col_offsets)
+    │         ────────────────┬───────────────
+    │                         ╰───────────────── TPU 8x128 alignment warning on `x_ptr[dim 0] (1)` (size 1): 87.5% padding waste
+────╯
+[triton2pallas] liger_rmsnorm_kernel | tpu-v6e | Tier 1 (Native TPU Mosaic) | VMEM 0.02% (7168 / 33554432 B) | grid_rank=1 (parallel)
+[liger_rmsnorm_kernel] PASS | max_abs_err=0.000e+00
 ```
 
-1. **Lower to TileIR.** The frontend parses `@triton.jit` functions and lowers operations to typed SSA values.
-2. **Recover tile accesses.** The affine pass follows pointer arithmetic back to base buffers and derives a Pallas `BlockSpec` for each buffer.
-3. **Audit TPU constraints.** The audit infers parallel or arbitrary grid dimensions, flags alignment waste, and rejects kernels whose estimated VMEM use exceeds the selected target's budget.
-4. **Emit Python.** The generated wrapper binds JAX inputs and Pallas references. Read/write buffers use Pallas input/output aliasing so loads after a store see the updated tile.
+## Quickstart
 
-For vector addition, the pointer expression `pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)` becomes a block shape of `(BLOCK_SIZE,)` and an index map of `lambda pid_0: (pid_0,)`. Each program receives the slice it needs and computes directly on its tile.
-
-Use `--dump-ir` to inspect TileIR and `--out` to save the generated module.
-
-```sh
-cargo run -- compile examples/05_blocked_matmul.py --target tpu-v6e --dump-ir --out target/matmul_pallas.py
+### Build & Test
+```bash
+cargo build --release
+cargo test --all-targets
 ```
 
-| Target flag | Assumed VMEM capacity per core |
-| --- | ---: |
-| `tpu-v5e` | 16 MiB |
-| `tpu-v5p` | 32 MiB |
-| `tpu-v6e` (default) | 32 MiB |
+### CLI Commands
 
-## Examples
+```bash
+# Audit BlockSpecs, lowering tier, VMEM usage, and 8x128 alignment
+triton2pallas audit examples/09_scev_pointer_matmul.py --target tpu-v6e
 
-| Kernel | Demonstrates |
-| --- | --- |
-| [Vector addition](examples/01_vector_add.py) | A one-dimensional grid and masked tail accesses in the Triton source |
-| [Fused RMSNorm](examples/02_fused_rmsnorm.py) | A tile-local reduction and scalar epsilon |
-| [Fused SwiGLU](examples/03_fused_swiglu.py) | Fused sigmoid and elementwise arithmetic |
-| [RoPE](examples/04_rope.py) | Four input buffers and two outputs |
-| [Blocked matrix multiplication](examples/05_blocked_matmul.py) | A two-dimensional grid and tile-local dot products |
+# Compile to JAX/Pallas and append a CPU interpret=True verification harness
+triton2pallas compile examples/11_liger_rmsnorm_constexpr.py \
+  --target tpu-v6e --const OFFSET=1 --verify -o liger_gemma.py
+python liger_gemma.py
 
-## Verification
+# Enforce strict Tier 1 Mosaic (hard-reject indirect gathers instead of downgrading to HBM)
+triton2pallas audit kernel.py --target tpu-v5e --strict-mosaic
 
-Run `cargo test --all-targets` for the Rust tests. The [CI workflow](.github/workflows/ci.yml) also generates all five examples and compares their outputs against JAX references in Pallas CPU interpretation mode.
+# Inspect the typed SSA TileIR after constexpr folding
+triton2pallas ir examples/11_liger_rmsnorm_constexpr.py --const OFFSET=1
+```
 
-For hardware testing, open the [TPU verification notebook](examples/colab-tpu-verification.ipynb) in Google Colab, select a TPU under **Runtime → Change runtime type**, and choose **Run all**. The notebook contains the five generated examples and a read-after-write regression. It disables interpretation and checks that the outputs reside on TPU. Hardware results are pending.
+## Reference Kernel Suite
 
-The generated wrapper defaults to `interpret=False`. Pass `interpret=True` to invoke it on CPU. For a new kernel, supply your own reference implementation because the generated verification harness recognizes the bundled kernel patterns by name.
+All 11 kernels in `examples/` are audited, lowered, and numerically verified in CI on every push:
 
-## Current scope
+| Kernel | Key Pattern Tested | Tier & Grid | Verification (`interpret=True`) |
+| :--- | :--- | :--- | :--- |
+| `01_vector_add.py` | 1D affine load/store + boundary masking | Tier 1 • 1D `parallel` | PASS |
+| `02_fused_rmsnorm.py` | Mixed tile + broadcast weight + `rsqrt` | Tier 1 • 1D `parallel` | PASS |
+| `03_fused_swiglu.py` | Fused SiLU gating (`tl.sigmoid`) | Tier 1 • 1D `parallel` | PASS |
+| `04_rope.py` | Multi-output rotary position embedding | Tier 1 • 1D `parallel` | PASS |
+| `05_blocked_matmul.py` | 2D tiled GEMM + K-loop lifting | Tier 1 • 3D `(p, p, arb)` | PASS |
+| `06_fused_softmax.py` | Row-wise `tl.max` + `tl.exp` + `tl.sum` | Tier 1 • 1D `parallel` | PASS |
+| `07_gelu_tanh.py` | Polynomial tanh GeLU activation | Tier 1 • 1D `parallel` | PASS |
+| `08_layernorm_mixed_precision.py` | `bf16`/`f32` `tl.cast` + variance reduction | Tier 1 • 1D `parallel` | PASS |
+| `09_scev_pointer_matmul.py` | Loop-carried `a_ptrs += BLOCK_K` SCEV | Tier 1 • 3D `(p, p, arb)` | PASS |
+| `10_block_ptr_matmul.py` | `tl.make_block_ptr` + `tl.advance` | Tier 1 • 3D `(p, p, arb)` | PASS |
+| `11_liger_rmsnorm_constexpr.py` | Mixed-rank `(1, BLOCK)` + 1D weight + `constexpr` | Tier 1 • 1D `parallel` | PASS (`0.000e+00`) |
 
-This compiler targets statically tiled kernels with affine memory accesses. It diagnoses unsupported constructs such as indirect gathers, atomics, and `while` loops. The emitter uses full-tile reference reads and writes and pads one-dimensional tails. Triton masks and load fallback values have limited coverage, so check the generated code and compare results for new kernels that depend on them.
+## Scope & Honest Limitations
+
+* **Verification backend:** Automated CI verification runs JAX Pallas with `interpret=True` on CPU, proving lowering semantics and numerical parity rather than measuring live TPU silicon MFU or closed-source Mosaic compiler pass rates.
+* **Performance portability:** GPU-tuned tile shapes (e.g. `1×128` or `64×32`) compile cleanly and trigger `[W202]` alignment warnings, but reaching peak TPU MXU/VPU utilization still requires re-tiling to `8×128` / `128×128` multiples and software pipelining.
+* **Unlowerable GPU intrinsics:** Raw NVIDIA PTX (`tl.inline_asm_elementwise`) and CUDA warp primitives are rejected upfront.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
