@@ -2,162 +2,245 @@ use clap::{Parser, Subcommand};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::ExitCode;
 use triton2pallas::codegen::pallas::emit_pallas_module;
-use triton2pallas::frontend::parse_triton_module;
-use triton2pallas::passes::affine_recovery::{recover_block_specs, RefRole};
+use triton2pallas::frontend::parse_triton_module_with_consts;
+use triton2pallas::passes::affine_recovery::recover_block_specs_with_mode;
 use triton2pallas::passes::tpu_audit::audit_tpu_constraints;
 use triton2pallas::verify::emit_verify_harness;
 use triton2pallas::TpuTarget;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "triton2pallas",
-    version,
-    about = "Deterministic Triton-to-JAX/Pallas TPU Mosaic compiler"
+    version = "0.3.0",
+    about = "Deterministic Triton-to-JAX/Pallas TPU Mosaic compiler with 3-tier lowering and static hardware verification"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand)]
 enum Commands {
-    /// Compile a Triton Python kernel to JAX/Pallas TPU Mosaic
+    /// Lower a @triton.jit kernel file into a runnable JAX/Pallas module.
     Compile {
-        /// Input Python file containing `@triton.jit` kernel(s)
+        /// Path to the Triton Python source file.
         input: PathBuf,
-
-        /// Target TPU architecture
+        /// Target Cloud TPU generation for VMEM & alignment checks.
         #[arg(long, value_enum, default_value_t = TpuTarget::V6e)]
         target: TpuTarget,
-
-        /// Output path for generated Pallas Python module
+        /// Reject non-affine accesses instead of downgrading to Tier 2 HBM refs.
+        #[arg(long)]
+        strict_mosaic: bool,
+        /// Override tl.constexpr values (repeatable, e.g. --const IS_CAUSAL=1 --const BLOCK_SIZE=128).
+        #[arg(long = "const", value_parser = parse_const_kv)]
+        consts: Vec<(String, i64)>,
+        /// Append an IR-driven CPU verification harness (interpret=True).
+        #[arg(long)]
+        verify: bool,
+        /// Output Python file path (prints to stdout if omitted).
         #[arg(short, long)]
         out: Option<PathBuf>,
-
-        /// Emit a standalone CPU verification harness (`interpret=True`)
-        #[arg(long, default_value_t = false)]
-        verify: bool,
-
-        /// Print lowered typed SSA TileIR to stdout
-        #[arg(long, default_value_t = false)]
-        dump_ir: bool,
+    },
+    /// Run affine/SCEV BlockSpec recovery and TPU hardware audit without emitting code.
+    Audit {
+        input: PathBuf,
+        #[arg(long, value_enum, default_value_t = TpuTarget::V6e)]
+        target: TpuTarget,
+        #[arg(long)]
+        strict_mosaic: bool,
+        #[arg(long = "const", value_parser = parse_const_kv)]
+        consts: Vec<(String, i64)>,
+    },
+    /// Dump the typed SSA TileIR after tl.constexpr partial evaluation.
+    Ir {
+        input: PathBuf,
+        #[arg(long = "const", value_parser = parse_const_kv)]
+        consts: Vec<(String, i64)>,
     },
 }
 
-fn main() -> ExitCode {
+fn parse_const_kv(s: &str) -> Result<(String, i64), String> {
+    let (k, v) = s
+        .split_once('=')
+        .ok_or_else(|| format!("Expected KEY=VALUE, got `{s}`"))?;
+    let parsed = v
+        .parse::<i64>()
+        .map_err(|_| format!("Invalid integer value `{v}` for constexpr `{k}`"))?;
+    Ok((k.trim().to_string(), parsed))
+}
+
+fn main() {
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Compile {
             input,
             target,
-            out,
+            strict_mosaic,
+            consts,
             verify,
-            dump_ir,
+            out,
         } => {
-            let filename = input.to_string_lossy().to_string();
-            let source = match fs::read_to_string(&input) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: failed to read `{filename}`: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let (filename, source) = read_source(&input);
+            let const_i64: HashMap<String, i64> = consts.into_iter().collect();
+            let const_usize: HashMap<String, usize> = const_i64
+                .iter()
+                .filter(|(_, &v)| v > 0)
+                .map(|(k, &v)| (k.clone(), v as usize))
+                .collect();
 
-            let module = match parse_triton_module(&source, &filename) {
+            let module = match parse_triton_module_with_consts(&source, &filename, &const_i64) {
                 Ok(m) => m,
-                Err(diag) => {
-                    diag.eprint(&filename, &source);
-                    return ExitCode::FAILURE;
+                Err(d) => {
+                    d.eprint(&filename, &source);
+                    std::process::exit(1);
                 }
             };
 
-            if dump_ir {
-                print!("{module}");
-            }
-
+            let mut full_py = String::new();
             for kernel in &module.kernels {
-                let recovery = match recover_block_specs(kernel) {
+                let recovery = match recover_block_specs_with_mode(kernel, strict_mosaic) {
                     Ok(r) => r,
-                    Err(diag) => {
-                        diag.eprint(&filename, &source);
-                        return ExitCode::FAILURE;
+                    Err(d) => {
+                        d.eprint(&filename, &source);
+                        std::process::exit(1);
                     }
                 };
-
-                let audit = match audit_tpu_constraints(kernel, &recovery, target, &HashMap::new())
-                {
+                let audit = match audit_tpu_constraints(kernel, &recovery, target, &const_usize) {
                     Ok(a) => a,
-                    Err(diag) => {
-                        diag.eprint(&filename, &source);
-                        return ExitCode::FAILURE;
+                    Err(d) => {
+                        d.eprint(&filename, &source);
+                        std::process::exit(1);
                     }
                 };
-
                 for w in &audit.warnings {
                     w.eprint(&filename, &source);
                 }
 
-                let mut py_code = emit_pallas_module(kernel, &recovery, &audit);
-                if verify {
-                    py_code.push_str(&emit_verify_harness(kernel, &recovery));
-                }
-
-                // Compact terminal compilation summary
                 let sem: Vec<&str> = audit
                     .dimension_semantics
                     .iter()
                     .map(|s| s.as_str())
                     .collect();
-                let vmem_kib = audit.peak_vmem_bytes as f64 / 1024.0;
-                let limit_mib = audit.vmem_limit_bytes as f64 / (1024.0 * 1024.0);
-                let align_status = if audit.warnings.is_empty() {
-                    "OK (8x128 aligned)".to_string()
-                } else {
-                    format!("{} warning(s)", audit.warnings.len())
-                };
-
-                println!("=== triton2pallas :: {} [{}] ===", kernel.name, target.name());
-                println!("  BlockSpecs ({}):", recovery.specs.len());
-                for spec in &recovery.specs {
-                    let role = match spec.role {
-                        RefRole::Input => "IN ",
-                        RefRole::Output => "OUT",
-                        RefRole::InOut => "I/O",
-                    };
-                    let shape: Vec<String> = spec.block_shape.iter().map(|d| d.to_string()).collect();
-                    println!(
-                        "    [{role}] {:<14} shape=({})  index_map=({})",
-                        spec.param_name,
-                        shape.join(", "),
-                        spec.index_map_exprs.join(", ")
-                    );
-                }
-                println!("  Semantics : {:?}", sem);
-                println!(
-                    "  VMEM      : {:.1} KiB / {:.0} MiB ({:.2}%)",
-                    vmem_kib, limit_mib, audit.vmem_utilization_pct
-                );
-                println!("  Alignment : {align_status}");
-                println!(
-                    "  Verify    : {}",
-                    if verify { "enabled (interpret=True)" } else { "disabled" }
+                eprintln!(
+                    "[triton2pallas] {} | {} | {} | VMEM {:.2}% ({} / {} B) | grid_rank={} ({})",
+                    kernel.name,
+                    audit.target.name(),
+                    audit.tier.label(),
+                    audit.vmem_utilization_pct,
+                    audit.peak_vmem_bytes,
+                    audit.vmem_limit_bytes,
+                    recovery.grid_rank,
+                    sem.join(", ")
                 );
 
-                if let Some(ref out_path) = out {
-                    if let Err(e) = fs::write(out_path, &py_code) {
-                        eprintln!("error: failed to write `{}`: {e}", out_path.display());
-                        return ExitCode::FAILURE;
-                    }
-                    println!("  Output    : {}", out_path.display());
-                } else if !dump_ir {
-                    println!("\n{py_code}");
+                full_py.push_str(&emit_pallas_module(kernel, &recovery, &audit));
+                if verify {
+                    full_py.push_str(&emit_verify_harness(kernel, &recovery));
                 }
+                full_py.push('\n');
             }
 
-            ExitCode::SUCCESS
+            if let Some(out_path) = out {
+                if let Err(e) = fs::write(&out_path, &full_py) {
+                    eprintln!("Failed to write {}: {e}", out_path.display());
+                    std::process::exit(1);
+                }
+            } else {
+                print!("{full_py}");
+            }
+        }
+        Commands::Audit {
+            input,
+            target,
+            strict_mosaic,
+            consts,
+        } => {
+            let (filename, source) = read_source(&input);
+            let const_i64: HashMap<String, i64> = consts.into_iter().collect();
+            let const_usize: HashMap<String, usize> = const_i64
+                .iter()
+                .filter(|(_, &v)| v > 0)
+                .map(|(k, &v)| (k.clone(), v as usize))
+                .collect();
+
+            let module = match parse_triton_module_with_consts(&source, &filename, &const_i64) {
+                Ok(m) => m,
+                Err(d) => {
+                    d.eprint(&filename, &source);
+                    std::process::exit(1);
+                }
+            };
+
+            for kernel in &module.kernels {
+                let recovery = match recover_block_specs_with_mode(kernel, strict_mosaic) {
+                    Ok(r) => r,
+                    Err(d) => {
+                        d.eprint(&filename, &source);
+                        std::process::exit(1);
+                    }
+                };
+                let audit = match audit_tpu_constraints(kernel, &recovery, target, &const_usize) {
+                    Ok(a) => a,
+                    Err(d) => {
+                        d.eprint(&filename, &source);
+                        std::process::exit(1);
+                    }
+                };
+                for w in &audit.warnings {
+                    w.eprint(&filename, &source);
+                }
+
+                println!("Kernel: {}", kernel.name);
+                println!("  Target:     {}", audit.target.name());
+                println!("  Tier:       {}", audit.tier.label());
+                println!("  Grid Rank:  {}", recovery.grid_rank);
+                println!(
+                    "  Semantics:  {:?}",
+                    audit
+                        .dimension_semantics
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                );
+                println!(
+                    "  VMEM Peak:  {} B / {} B ({:.2}%)",
+                    audit.peak_vmem_bytes, audit.vmem_limit_bytes, audit.vmem_utilization_pct
+                );
+                for spec in &recovery.specs {
+                    println!(
+                        "  BlockSpec:  {} ({:?}, {:?}) shape={:?} idx={:?}",
+                        spec.param_name,
+                        spec.role,
+                        spec.memory_space,
+                        spec.block_shape,
+                        spec.index_map_exprs
+                    );
+                }
+            }
+        }
+        Commands::Ir { input, consts } => {
+            let (filename, source) = read_source(&input);
+            let const_i64: HashMap<String, i64> = consts.into_iter().collect();
+            match parse_triton_module_with_consts(&source, &filename, &const_i64) {
+                Ok(m) => print!("{m}"),
+                Err(d) => {
+                    d.eprint(&filename, &source);
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+}
+
+fn read_source(path: &PathBuf) -> (String, String) {
+    let filename = path.display().to_string();
+    match fs::read_to_string(path) {
+        Ok(s) => (filename, s),
+        Err(e) => {
+            eprintln!("Failed to read {filename}: {e}");
+            std::process::exit(1);
         }
     }
 }

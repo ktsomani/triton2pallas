@@ -1,4 +1,4 @@
-/target/
-/.idea/
+/target
+*.pyc
 __pycache__/
-*.py[cod]
+.idea/

@@ -4,6 +4,7 @@ pub mod frontend;
 pub mod ir;
 pub mod passes;
 pub mod verify;
+
 use clap::ValueEnum;
 
 /// Supported Google Cloud TPU hardware targets and their static VMEM capacities.

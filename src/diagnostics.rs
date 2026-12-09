@@ -42,6 +42,14 @@ pub enum Diagnostic {
         span: Span,
     },
 
+    #[error("Lowering tier downgrade to {tier} due to `{construct}`: {reason}")]
+    TierDowngradeWarning {
+        tier: String,
+        construct: String,
+        reason: String,
+        span: Span,
+    },
+
     #[error("Static VMEM budget exceeded on {target}: {used_bytes} B > {limit_bytes} B")]
     VmemExceeded {
         used_bytes: usize,
@@ -67,13 +75,17 @@ impl Diagnostic {
             | Diagnostic::UnsupportedConstruct { span, .. }
             | Diagnostic::UndefinedVariable { span, .. }
             | Diagnostic::NonAffineAccess { span, .. }
+            | Diagnostic::TierDowngradeWarning { span, .. }
             | Diagnostic::VmemExceeded { span, .. }
             | Diagnostic::AlignmentWarning { span, .. } => *span,
         }
     }
 
     pub fn is_warning(&self) -> bool {
-        matches!(self, Diagnostic::AlignmentWarning { .. })
+        matches!(
+            self,
+            Diagnostic::AlignmentWarning { .. } | Diagnostic::TierDowngradeWarning { .. }
+        )
     }
 
     pub fn code(&self) -> &'static str {
@@ -83,6 +95,7 @@ impl Diagnostic {
             Diagnostic::UnsupportedConstruct { .. } => "E003",
             Diagnostic::UndefinedVariable { .. } => "E004",
             Diagnostic::NonAffineAccess { .. } => "E101",
+            Diagnostic::TierDowngradeWarning { .. } => "W102",
             Diagnostic::VmemExceeded { .. } => "E201",
             Diagnostic::AlignmentWarning { .. } => "W202",
         }

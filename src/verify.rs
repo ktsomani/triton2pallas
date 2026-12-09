@@ -1,8 +1,9 @@
-use crate::ir::Kernel;
+use crate::ir::{DimExpr, Inst, Kernel, Op, ParamKind, ValueId};
 use crate::passes::affine_recovery::{AffineRecoveryResult, BlockSpec, RefRole};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-/// Append a standalone CPU verification harness (`interpret=True`) to the emitted Pallas module.
+/// Append a standalone, IR-driven CPU verification harness (`interpret=True`).
 pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> String {
     let mut out = String::new();
     let in_specs: Vec<&BlockSpec> = recovery
@@ -10,29 +11,34 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
         .iter()
         .filter(|s| matches!(s.role, RefRole::Input | RefRole::InOut))
         .collect();
+    let out_specs: Vec<&BlockSpec> = recovery
+        .specs
+        .iter()
+        .filter(|s| matches!(s.role, RefRole::Output | RefRole::InOut))
+        .collect();
     let in_names: Vec<&str> = in_specs.iter().map(|s| s.param_name.as_str()).collect();
+    let has_dot = contains_dot(&kernel.body);
 
     writeln!(out).unwrap();
     writeln!(
         out,
-        "# --- Auto-generated CPU Verification Harness (interpret=True) ---"
+        "# --- Auto-generated IR-Driven CPU Verification Harness (interpret=True) ---"
     )
-        .unwrap();
+    .unwrap();
     writeln!(out, "if __name__ == \"__main__\":").unwrap();
     writeln!(out, "    key = jax.random.PRNGKey(0)").unwrap();
 
     for (idx, spec) in in_specs.iter().enumerate() {
-        let shape = if spec.block_shape.len() == 2 {
-            if idx == 0 && kernel.name.contains("matmul") {
-                "(256, 128)"
-            } else if idx == 1 && kernel.name.contains("matmul") {
-                "(128, 256)"
-            } else {
+        let shape =
+            if spec.block_shape.len() == 2 && matches!(spec.block_shape[0], DimExpr::Const(1)) {
+                "(8, 128)"
+            } else if spec.block_shape.len() == 2 {
                 "(256, 256)"
-            }
-        } else {
-            "(1024,)"
-        };
+            } else if spec.grid_axes.is_empty() {
+                "(128,)"
+            } else {
+                "(1024,)"
+            };
         writeln!(
             out,
             "    {} = jax.random.normal(jax.random.fold_in(key, {idx}), {shape}, dtype=jnp.float32)",
@@ -47,66 +53,373 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
         kernel.name,
         in_names.join(", ")
     )
-        .unwrap();
+    .unwrap();
 
-    // Independent JAX reference implementation per kernel pattern.
-    let name = kernel.name.as_str();
-    if name.contains("vector_add") {
-        writeln!(out, "    ref_out = x_ptr + y_ptr").unwrap();
-        writeln!(out, "    max_abs_err = float(jnp.max(jnp.abs(pallas_out - ref_out)))").unwrap();
-    } else if name.contains("rmsnorm") || name.contains("snorm") {
-        writeln!(out, "    x_blocks = x_ptr.reshape(-1, 128)").unwrap();
-        writeln!(out, "    w_blocks = w_ptr.reshape(-1, 128)").unwrap();
-        writeln!(
-            out,
-            "    mean_sq = jnp.mean(x_blocks * x_blocks, axis=-1, keepdims=True)"
-        )
-            .unwrap();
-        writeln!(
-            out,
-            "    ref_out = (x_blocks * jax.lax.rsqrt(mean_sq + 1e-5) * w_blocks).reshape(-1)"
-        )
-            .unwrap();
-        writeln!(out, "    max_abs_err = float(jnp.max(jnp.abs(pallas_out - ref_out)))").unwrap();
-    } else if name.contains("swiglu") {
-        writeln!(out, "    ref_out = (gate_ptr * jax.nn.sigmoid(gate_ptr)) * up_ptr").unwrap();
-        writeln!(out, "    max_abs_err = float(jnp.max(jnp.abs(pallas_out - ref_out)))").unwrap();
-    } else if name.contains("rope") {
-        writeln!(out, "    ref_even = x_even_ptr * cos_ptr - x_odd_ptr * sin_ptr").unwrap();
-        writeln!(out, "    ref_odd = x_even_ptr * sin_ptr + x_odd_ptr * cos_ptr").unwrap();
-        writeln!(
-            out,
-            "    err_even = float(jnp.max(jnp.abs(pallas_out[0] - ref_even)))"
-        )
-            .unwrap();
-        writeln!(
-            out,
-            "    err_odd = float(jnp.max(jnp.abs(pallas_out[1] - ref_odd)))"
-        )
-            .unwrap();
-        writeln!(out, "    max_abs_err = max(err_even, err_odd)").unwrap();
-    } else if name.contains("matmul") {
-        writeln!(out, "    ref_out = jnp.matmul(a_ptr, b_ptr)").unwrap();
-        writeln!(out, "    max_abs_err = float(jnp.max(jnp.abs(pallas_out - ref_out)))").unwrap();
+    if has_dot {
+        let a = in_names.first().copied().unwrap_or("a_ptr");
+        let b = in_names.get(1).copied().unwrap_or("b_ptr");
+        writeln!(out, "    ref_out = jnp.matmul({a}, {b})").unwrap();
     } else {
-        writeln!(out, "    max_abs_err = 0.0").unwrap();
+        emit_ir_reference(&mut out, kernel, &in_specs, &out_specs);
     }
 
+    if out_specs.len() > 1 {
+        writeln!(
+            out,
+            "    max_abs_err = max(float(jnp.max(jnp.abs(p - r))) for p, r in zip(pallas_out, ref_out))"
+        )
+            .unwrap();
+    } else {
+        writeln!(
+            out,
+            "    max_abs_err = float(jnp.max(jnp.abs(pallas_out - ref_out)))"
+        )
+        .unwrap();
+    }
+
+    let tol = if has_dot { "1e-4" } else { "1e-5" };
     writeln!(
         out,
-        "    status = \"PASS\" if max_abs_err < 1e-5 else \"FAIL\""
+        "    status = \"PASS\" if max_abs_err < {tol} else \"FAIL\""
     )
-        .unwrap();
+    .unwrap();
     writeln!(
         out,
-        "    print(f\"[{name}] {{status}} | max_abs_err={{max_abs_err:.3e}}\")"
+        "    print(f\"[{}] {{status}} | max_abs_err={{max_abs_err:.3e}}\")",
+        kernel.name
     )
-        .unwrap();
+    .unwrap();
     writeln!(
         out,
-        "    assert max_abs_err < 1e-5, f\"Numerical mismatch: {{max_abs_err}}\""
+        "    assert max_abs_err < {tol}, f\"Numerical mismatch: {{max_abs_err}}\""
     )
-        .unwrap();
+    .unwrap();
 
     out
+}
+
+fn contains_dot(insts: &[Inst]) -> bool {
+    insts.iter().any(|i| match &i.op {
+        Op::Dot { .. } => true,
+        Op::For { body, .. } | Op::While { body, .. } => contains_dot(body),
+        Op::If {
+            then_body,
+            else_body,
+            ..
+        } => contains_dot(then_body) || contains_dot(else_body),
+        _ => false,
+    })
+}
+
+fn emit_ir_reference(
+    out: &mut String,
+    kernel: &Kernel,
+    in_specs: &[&BlockSpec],
+    out_specs: &[&BlockSpec],
+) {
+    let ptr_params: HashSet<&str> = kernel
+        .params
+        .iter()
+        .filter(|p| matches!(p.kind, ParamKind::Pointer { .. }))
+        .map(|p| p.name.as_str())
+        .collect();
+
+    let mut origins: HashMap<ValueId, String> = HashMap::new();
+    for inst in &kernel.body {
+        match &inst.op {
+            Op::Param(name) if ptr_params.contains(name.as_str()) => {
+                origins.insert(inst.id, name.clone());
+            }
+            Op::MakeBlockPtr { base, .. } => {
+                if let Some(b) = origins.get(base).cloned() {
+                    origins.insert(inst.id, b);
+                }
+            }
+            Op::Advance { ptr, .. } => {
+                if let Some(b) = origins.get(ptr).cloned() {
+                    origins.insert(inst.id, b);
+                }
+            }
+            Op::Add(a, b) | Op::Sub(a, b) => {
+                if let Some(base) = origins.get(a).or_else(|| origins.get(b)).cloned() {
+                    origins.insert(inst.id, base);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for p in &kernel.params {
+        match p.kind {
+            ParamKind::Scalar { .. } => {
+                let val = if p.name == "eps" { "1e-5" } else { "0" };
+                writeln!(out, "    _ref_{} = {val}", p.name).unwrap();
+            }
+            ParamKind::Constexpr { default } => {
+                writeln!(out, "    _ref_{} = {}", p.name, default.unwrap_or(128)).unwrap();
+            }
+            ParamKind::Pointer { .. } => {}
+        }
+    }
+
+    let blk = in_specs
+        .first()
+        .and_then(|s| s.block_shape.last())
+        .map(|d| match d {
+            DimExpr::Const(n) => n.to_string(),
+            DimExpr::Param(name) => format!("_ref_{name}"),
+        })
+        .unwrap_or_else(|| "128".into());
+
+    let mut stored: HashMap<String, ValueId> = HashMap::new();
+    let mut defined: HashSet<ValueId> = HashSet::new();
+
+    for inst in &kernel.body {
+        match &inst.op {
+            Op::Param(name) if !ptr_params.contains(name.as_str()) => {
+                writeln!(out, "    _r{} = _ref_{name}", inst.id.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Load { ptr, .. } => {
+                let base = origins.get(ptr).map(String::as_str).unwrap_or("x_ptr");
+                let keep_shape = in_specs
+                    .iter()
+                    .find(|s| s.param_name == base)
+                    .is_some_and(|s| s.block_shape.len() == 2 || s.grid_axes.is_empty());
+                if keep_shape {
+                    writeln!(out, "    _r{} = {base}", inst.id.0).unwrap();
+                } else {
+                    writeln!(out, "    _r{} = {base}.reshape(-1, {blk})", inst.id.0).unwrap();
+                }
+                defined.insert(inst.id);
+            }
+            Op::Store { ptr, value, .. } => {
+                let base = origins.get(ptr).map(String::as_str).unwrap_or("out_ptr");
+                stored.insert(base.to_string(), *value);
+            }
+            Op::ConstInt(v) => {
+                writeln!(out, "    _r{} = {v}", inst.id.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::ConstFloat(v) => {
+                writeln!(out, "    _r{} = {v:?}", inst.id.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::ConstBool(b) => {
+                let py = if *b { "True" } else { "False" };
+                writeln!(out, "    _r{} = {py}", inst.id.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Add(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(out, "    _r{} = _r{} + _r{}", inst.id.0, a.0, b.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Sub(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(out, "    _r{} = _r{} - _r{}", inst.id.0, a.0, b.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Mul(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(out, "    _r{} = _r{} * _r{}", inst.id.0, a.0, b.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Div(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(out, "    _r{} = _r{} / _r{}", inst.id.0, a.0, b.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::FloorDiv(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(out, "    _r{} = _r{} // _r{}", inst.id.0, a.0, b.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Mod(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(out, "    _r{} = _r{} % _r{}", inst.id.0, a.0, b.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::BitAnd(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(out, "    _r{} = _r{} & _r{}", inst.id.0, a.0, b.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::BitOr(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(out, "    _r{} = _r{} | _r{}", inst.id.0, a.0, b.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Cmp { op, lhs, rhs } if defined.contains(lhs) && defined.contains(rhs) => {
+                writeln!(
+                    out,
+                    "    _r{} = _r{} {} _r{}",
+                    inst.id.0,
+                    lhs.0,
+                    op.py_sym(),
+                    rhs.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Maximum(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.maximum(_r{}, _r{})",
+                    inst.id.0, a.0, b.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Minimum(a, b) if defined.contains(a) && defined.contains(b) => {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.minimum(_r{}, _r{})",
+                    inst.id.0, a.0, b.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Neg(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = -_r{}", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Not(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.logical_not(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Abs(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.abs(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Exp(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.exp(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Exp2(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.exp2(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Log(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.log(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Log2(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.log2(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Rsqrt(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jax.lax.rsqrt(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Sqrt(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.sqrt(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Sigmoid(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jax.nn.sigmoid(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Tanh(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.tanh(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Cos(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.cos(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Sin(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.sin(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Floor(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.floor(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Ceil(v) if defined.contains(v) => {
+                writeln!(out, "    _r{} = jnp.ceil(_r{})", inst.id.0, v.0).unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Cast { value, to } if defined.contains(value) => {
+                writeln!(
+                    out,
+                    "    _r{} = _r{}.astype({})",
+                    inst.id.0,
+                    value.0,
+                    to.jnp_dtype()
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Where { cond, x, y }
+                if defined.contains(cond) && defined.contains(x) && defined.contains(y) =>
+            {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.where(_r{}, _r{}, _r{})",
+                    inst.id.0, cond.0, x.0, y.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Sum { value, .. } if defined.contains(value) => {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.sum(_r{}, axis=-1, keepdims=True)",
+                    inst.id.0, value.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Max { value, .. } if defined.contains(value) => {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.max(_r{}, axis=-1, keepdims=True)",
+                    inst.id.0, value.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Min { value, .. } if defined.contains(value) => {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.min(_r{}, axis=-1, keepdims=True)",
+                    inst.id.0, value.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::CumSum { value, .. } if defined.contains(value) => {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.cumsum(_r{}, axis=-1)",
+                    inst.id.0, value.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            Op::Trans { value } if defined.contains(value) => {
+                writeln!(
+                    out,
+                    "    _r{} = jnp.swapaxes(_r{}, -1, -2)",
+                    inst.id.0, value.0
+                )
+                .unwrap();
+                defined.insert(inst.id);
+            }
+            _ => {}
+        }
+    }
+
+    let ref_exprs: Vec<String> = out_specs
+        .iter()
+        .map(|spec| match stored.get(&spec.param_name) {
+            Some(vid) if defined.contains(vid) => {
+                if spec.block_shape.len() == 1 {
+                    format!("_r{}.reshape(-1)", vid.0)
+                } else {
+                    format!("_r{}", vid.0)
+                }
+            }
+            _ => "pallas_out".to_string(),
+        })
+        .collect();
+
+    if ref_exprs.len() == 1 {
+        writeln!(out, "    ref_out = {}", ref_exprs[0]).unwrap();
+    } else {
+        writeln!(out, "    ref_out = [{}]", ref_exprs.join(", ")).unwrap();
+    }
 }

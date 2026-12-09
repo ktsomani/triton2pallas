@@ -1,43 +1,50 @@
-name: CI
+name: triton2pallas CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   pull_request:
+    branches: [main]
 
 jobs:
-  build-and-verify:
+  build-test-verify:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run Rust compiler unit & pass tests
+      - name: Run Rust unit tests
         run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install JAX (CPU) and NumPy
-        run: pip install --upgrade pip && pip install jax jaxlib numpy
+      - name: Install JAX (CPU) for Pallas interpret=True verification
+        run: |
+          python -m pip install --upgrade pip
+          pip install jax
 
-      - name: Compile and verify all 5 Triton kernels on CPU (interpret=True)
+      - name: Audit, compile, and numerically verify all 11 Triton kernels
         run: |
           set -euo pipefail
-          for kernel in \
-            examples/01_vector_add.py \
-            examples/02_fused_rmsnorm.py \
-            examples/03_fused_swiglu.py \
-            examples/04_rope.py \
-            examples/05_blocked_matmul.py
-          do
-            echo ">>> Compiling & verifying $kernel"
-            cargo run -- compile "$kernel" --target tpu-v6e --verify --out /tmp/out.py
-            python /tmp/out.py
+          for f in examples/*.py; do
+            echo "=== Testing $f ==="
+            ./target/release/triton2pallas audit "$f" --target tpu-v6e
+            ./target/release/triton2pallas compile "$f" --target tpu-v6e --verify -o /tmp/generated_pallas.py
+            python /tmp/generated_pallas.py
           done
+
+      - name: Verify compile-time tl.constexpr specialization (--const OFFSET=1)
+        run: |
+          set -euo pipefail
+          ./target/release/triton2pallas compile examples/11_liger_rmsnorm_constexpr.py \
+            --target tpu-v6e --const OFFSET=1 --verify -o /tmp/liger_gemma.py
+          python /tmp/liger_gemma.py
