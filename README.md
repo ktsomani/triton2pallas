@@ -110,7 +110,7 @@ No kernel in this suite has published results from real TPU hardware yet.
 
 * **`--verify`** checks numerical results on CPU with `interpret=True`, which skips TPU-only rules.
 * **`tests/tpu_lowering.py`** checks, without hardware, that JAX accepts every example kernel for v5e, v5p and v6e. It does not run the TPU's own compiler.
-* **[`colab-tpu-verification.ipynb`](examples/colab-tpu-verification.ipynb)** runs six kernels on a Colab TPU, but they are snapshots from an older compiler version and need regenerating.
+* **[`colab-tpu-verification.ipynb`](examples/colab-tpu-verification.ipynb)** builds the current compiler on a Colab TPU (choose **v5e-1**), runs every kernel with `tests/tpu_hardware.py`, checks the results against NumPy, and times each one against plain JAX.
 
 ## License
 
