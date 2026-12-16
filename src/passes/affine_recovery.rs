@@ -401,16 +401,12 @@ impl<'a> RecoveryCtx<'a> {
                     SymVal::Affine(AffineExpr::atom(AffineAtom::Arange {
                         start: *start,
                         end: end_str,
+                        dim: 0,
                     }))
                 }
                 Op::ExpandDims { value, .. }
                 | Op::BroadcastTo { value, .. }
-                | Op::Reshape { value, .. } => {
-                    self.env.get(value).cloned().unwrap_or(SymVal::NonAffine {
-                        base_hint: None,
-                        reason: "reshaped/expanded value is non-affine".into(),
-                    })
-                }
+                | Op::Reshape { value, .. } => eval_reshape(self.env.get(value), &inst.op),
                 Op::MakeBlockPtr {
                     base,
                     offsets,
@@ -704,7 +700,7 @@ impl<'a> RecoveryCtx<'a> {
     ) -> Result<(), Diagnostic> {
         match self.env.get(&ptr_id).cloned() {
             Some(SymVal::Ptr { base, offset }) => {
-                let spec = synthesize_block_spec(&base, &offset, role, span);
+                let spec = synthesize_block_spec(&base, &offset, role, span)?;
                 self.insert_or_merge_spec(spec);
                 Ok(())
             }
@@ -829,14 +825,12 @@ fn eval_insts_pure(insts: &[Inst], ptr_params: &HashSet<&str>, env: &mut HashMap
                 SymVal::Affine(AffineExpr::atom(AffineAtom::Arange {
                     start: *start,
                     end: end_str,
+                    dim: 0,
                 }))
             }
             Op::ExpandDims { value, .. }
             | Op::BroadcastTo { value, .. }
-            | Op::Reshape { value, .. } => env.get(value).cloned().unwrap_or(SymVal::NonAffine {
-                base_hint: None,
-                reason: "non-affine".into(),
-            }),
+            | Op::Reshape { value, .. } => eval_reshape(env.get(value), &inst.op),
             Op::MakeBlockPtr {
                 base,
                 offsets,
@@ -861,6 +855,58 @@ fn eval_insts_pure(insts: &[Inst], ptr_params: &HashSet<&str>, env: &mut HashMap
         };
         env.insert(inst.id, val);
     }
+}
+
+/// Track which tile dimension each `arange` varies along through unit-dimension reshapes.
+fn eval_reshape(val: Option<&SymVal>, op: &Op) -> SymVal {
+    let non_affine = |val: Option<&SymVal>| SymVal::NonAffine {
+        base_hint: base_of_sym(val),
+        reason: "reshaped index is not a simple per-dimension range".into(),
+    };
+    let Some(val) = val else {
+        return non_affine(None);
+    };
+    let remap = |expr: &AffineExpr| -> Option<AffineExpr> {
+        let mut terms = BTreeMap::new();
+        for (atom, coeff) in &expr.terms {
+            let atom = match atom {
+                AffineAtom::Arange { start, end, dim } => AffineAtom::Arange {
+                    start: *start,
+                    end: end.clone(),
+                    dim: match op {
+                        Op::ExpandDims { axis, .. } if axis <= dim => dim + 1,
+                        // Only `[n] -> [1, .., n, .., 1]` keeps a range on one dimension.
+                        Op::Reshape { shape, .. } => {
+                            let mut wide = shape
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, d)| **d != DimExpr::Const(1));
+                            match (wide.next(), wide.next()) {
+                                (Some((pos, _)), None) => pos,
+                                _ => return None,
+                            }
+                        }
+                        _ => *dim,
+                    },
+                },
+                other => other.clone(),
+            };
+            terms.insert(atom, coeff.clone());
+        }
+        Some(AffineExpr {
+            terms,
+            const_offset: expr.const_offset,
+        })
+    };
+    match val {
+        SymVal::Affine(e) => remap(e).map(SymVal::Affine),
+        SymVal::Ptr { base, offset } => remap(offset).map(|offset| SymVal::Ptr {
+            base: base.clone(),
+            offset,
+        }),
+        other => Some(other.clone()),
+    }
+    .unwrap_or_else(|| non_affine(Some(val)))
 }
 
 fn eval_make_block_ptr(
@@ -1000,13 +1046,40 @@ fn eval_mul(lhs: Option<&SymVal>, rhs: Option<&SymVal>) -> SymVal {
 }
 
 fn coeff_factors(coeff: &AffineCoeff) -> Vec<String> {
-    let mut factors = match coeff {
+    let factors = match coeff {
         AffineCoeff::Const(1) => vec![],
         AffineCoeff::Const(c) => vec![c.to_string()],
         AffineCoeff::Symbolic(syms) => syms.clone(),
     };
+    normalize_factors(factors)
+}
+
+/// Canonical stride product: one folded integer plus sorted symbols, so `128 * 128 * K` and
+/// `16384 * K` compare equal. TTIR needs this because `tl.constexpr` values arrive as literals.
+fn normalize_factors(mut factors: Vec<String>) -> Vec<String> {
     factors.sort();
-    factors
+    if factors.iter().any(|f| f.contains('+')) {
+        return factors; // a sum of products, not a single product
+    }
+    let mut product: i64 = 1;
+    let mut out = Vec::new();
+    for f in factors {
+        match f.parse::<i64>().ok().and_then(|n| product.checked_mul(n)) {
+            Some(p) => product = p,
+            None => out.push(f),
+        }
+    }
+    if product != 1 {
+        out.insert(0, product.to_string());
+    }
+    out
+}
+
+/// Sort key for tensor-dimension order: more symbolic strides first, then larger literal strides.
+fn stride_rank(factors: &[String]) -> (usize, i64) {
+    let literal = factors.iter().find_map(|f| f.parse().ok()).unwrap_or(1);
+    let symbols = factors.iter().filter(|f| f.parse::<i64>().is_err()).count();
+    (symbols, literal)
 }
 
 fn expr_scalar_factors(expr: &AffineExpr) -> Vec<String> {
@@ -1023,8 +1096,7 @@ fn expr_scalar_factors(expr: &AffineExpr) -> Vec<String> {
         }
         factors.extend(coeff_factors(coeff));
     }
-    factors.sort();
-    factors
+    normalize_factors(factors)
 }
 
 fn factors_to_coeff(factors: Vec<String>) -> AffineCoeff {
@@ -1080,34 +1152,65 @@ fn synthesize_block_spec_from_block_ptr(
     }
 }
 
-fn synthesize_block_spec(base: &str, offset: &AffineExpr, role: RefRole, span: Span) -> BlockSpec {
-    let mut arange_dims: Vec<(String, Vec<String>)> = Vec::new();
+fn synthesize_block_spec(
+    base: &str,
+    offset: &AffineExpr,
+    role: RefRole,
+    span: Span,
+) -> Result<BlockSpec, Diagnostic> {
+    // An offset term that ends up in no BlockSpec dimension would silently read the wrong tile.
+    let unrepresentable = |term: String| {
+        Diagnostic::NonAffineAccess {
+        ptr_expr: base.to_string(),
+        reason: format!(
+            "offset term {term} does not match any tile dimension, so no BlockSpec index_map can express it"
+        ),
+        span,
+    }
+    };
+    if offset.const_offset != 0 {
+        return Err(unrepresentable(format!("`{}`", offset.const_offset)));
+    }
+
+    let mut arange_dims: Vec<(String, Vec<String>, usize)> = Vec::new();
     let mut pid_terms: Vec<(u8, Vec<String>)> = Vec::new();
-    let mut loop_iv_terms: Vec<Vec<String>> = Vec::new();
+    let mut loop_iv_terms: Vec<(&str, Vec<String>)> = Vec::new();
 
     for (atom, coeff) in &offset.terms {
         match atom {
-            AffineAtom::Arange { end, .. } => {
-                arange_dims.push((end.clone(), coeff_factors(coeff)));
+            AffineAtom::Arange { end, dim, .. } => {
+                arange_dims.push((end.clone(), coeff_factors(coeff), *dim));
             }
             AffineAtom::ProgramId(axis) => {
                 pid_terms.push((*axis, coeff_factors(coeff)));
             }
-            AffineAtom::LoopIv(_) => {
-                loop_iv_terms.push(coeff_factors(coeff));
+            AffineAtom::LoopIv(iv) => {
+                loop_iv_terms.push((iv, coeff_factors(coeff)));
             }
-            _ => {}
+            AffineAtom::Symbol(name) => return Err(unrepresentable(format!("`{name}`"))),
         }
     }
 
-    arange_dims.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    arange_dims.sort_by(|a, b| {
+        stride_rank(&b.1)
+            .cmp(&stride_rank(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if arange_dims.windows(2).any(|w| w[0].2 > w[1].2) {
+        return Err(Diagnostic::UnsupportedConstruct {
+            construct: format!("transposed access on `{base}`"),
+            reason: "Tile dimensions are ordered differently from the tensor's strides; load the tile untransposed and apply `tl.trans`".into(),
+            span,
+        });
+    }
 
     let mut block_shape = Vec::new();
     let mut index_map_exprs = Vec::new();
     let mut grid_axes = Vec::new();
     let mut matched_pids: HashSet<u8> = HashSet::new();
 
-    for (end_str, stride_factors) in &arange_dims {
+    for (end_str, stride_factors, _) in &arange_dims {
         let dim = end_str
             .parse::<usize>()
             .map(DimExpr::Const)
@@ -1116,20 +1219,32 @@ fn synthesize_block_spec(base: &str, offset: &AffineExpr, role: RefRole, span: S
 
         let mut expected = stride_factors.clone();
         expected.push(end_str.clone());
-        expected.sort();
+        let expected = normalize_factors(expected);
 
         if let Some((axis, _)) = pid_terms.iter().find(|(_, f)| *f == expected) {
             matched_pids.insert(*axis);
             grid_axes.push(*axis);
             index_map_exprs.push(format!("pid_{axis}"));
-        } else if loop_iv_terms
+        } else if let Some(pos) = loop_iv_terms
             .iter()
-            .any(|f| f == stride_factors || f == &expected)
+            .position(|(_, f)| f == stride_factors || f == &expected)
         {
+            loop_iv_terms.remove(pos);
             index_map_exprs.push("__loop_iv__".to_string());
         } else {
             index_map_exprs.push("0".to_string());
         }
+    }
+
+    if let Some((iv, stride)) = loop_iv_terms.first() {
+        return Err(unrepresentable(format!(
+            "`{}` per iteration of loop `{iv}`",
+            if stride.is_empty() {
+                "1".to_string()
+            } else {
+                stride.join(" * ")
+            }
+        )));
     }
 
     // Handle mixed-rank row-wise Triton kernels (e.g. `X_ptr + pid_0 * row_stride + tl.arange(0, BLOCK_N)`):
@@ -1151,7 +1266,7 @@ fn synthesize_block_spec(base: &str, offset: &AffineExpr, role: RefRole, span: S
         index_map_exprs.push("0".to_string());
     }
 
-    BlockSpec {
+    Ok(BlockSpec {
         param_name: base.to_string(),
         role,
         memory_space: MemorySpace::Vmem,
@@ -1160,5 +1275,5 @@ fn synthesize_block_spec(base: &str, offset: &AffineExpr, role: RefRole, span: S
         grid_axes,
         dynamic_loop_axes: Vec::new(),
         span,
-    }
+    })
 }

@@ -1,3 +1,4 @@
+use crate::codegen::pallas::{py_cast, py_float};
 use crate::ir::{DimExpr, Inst, Kernel, Op, ParamKind, ValueId};
 use crate::passes::affine_recovery::{AffineRecoveryResult, BlockSpec, MemorySpace, RefRole};
 use std::collections::{HashMap, HashSet};
@@ -88,7 +89,17 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
         let b = in_names.get(1).copied().unwrap_or("b_ptr");
         writeln!(out, "    ref_out = jnp.matmul({a}, {b})").unwrap();
     } else {
-        emit_ir_reference(&mut out, kernel, &in_specs, &out_specs);
+        let complete = emit_ir_reference(&mut out, kernel, &in_specs, &out_specs);
+        if !complete {
+            // Never report PASS for a kernel that was not compared against anything.
+            writeln!(
+                out,
+                "    raise SystemExit(\"[{}] UNVERIFIED | it ran, but the harness cannot derive an independent reference for it\")",
+                kernel.name
+            )
+            .unwrap();
+            return out;
+        }
     }
 
     if out_specs.len() > 1 {
@@ -152,12 +163,13 @@ fn contains_exp(insts: &[Inst]) -> bool {
     })
 }
 
+/// Emit `ref_out`. Returns false (emitting no `ref_out`) if any output has no reference.
 fn emit_ir_reference(
     out: &mut String,
     kernel: &Kernel,
     in_specs: &[&BlockSpec],
     out_specs: &[&BlockSpec],
-) {
+) -> bool {
     let ptr_params: HashSet<&str> = kernel
         .params
         .iter()
@@ -261,7 +273,7 @@ fn emit_ir_reference(
                 defined.insert(inst.id);
             }
             Op::ConstFloat(v) => {
-                writeln!(out, "    _r{} = {v:?}", inst.id.0).unwrap();
+                writeln!(out, "    _r{} = {}", inst.id.0, py_float(*v)).unwrap();
                 defined.insert(inst.id);
             }
             Op::ConstBool(b) => {
@@ -392,14 +404,8 @@ fn emit_ir_reference(
                 defined.insert(inst.id);
             }
             Op::Cast { value, to } if defined.contains(value) => {
-                writeln!(
-                    out,
-                    "    _r{} = _r{}.astype({})",
-                    inst.id.0,
-                    value.0,
-                    to.jnp_dtype()
-                )
-                .unwrap();
+                let rhs = py_cast(&format!("_r{}", value.0), &inst.ty, *to);
+                writeln!(out, "    _r{} = {rhs}", inst.id.0).unwrap();
                 defined.insert(inst.id);
             }
             Op::Where { cond, x, y }
@@ -505,23 +511,27 @@ fn emit_ir_reference(
         }
     }
 
-    let ref_exprs: Vec<String> = out_specs
+    let ref_exprs: Option<Vec<String>> = out_specs
         .iter()
         .map(|spec| match stored.get(&spec.param_name) {
             Some(vid) if defined.contains(vid) => {
                 if spec.block_shape.len() == 1 {
-                    format!("_r{}.reshape(-1)", vid.0)
+                    Some(format!("_r{}.reshape(-1)", vid.0))
                 } else {
-                    format!("_r{}", vid.0)
+                    Some(format!("_r{}", vid.0))
                 }
             }
-            _ => "pallas_out".to_string(),
+            _ => None,
         })
         .collect();
+    let Some(ref_exprs) = ref_exprs else {
+        return false;
+    };
 
     if ref_exprs.len() == 1 {
         writeln!(out, "    ref_out = {}", ref_exprs[0]).unwrap();
     } else {
         writeln!(out, "    ref_out = [{}]", ref_exprs.join(", ")).unwrap();
     }
+    true
 }

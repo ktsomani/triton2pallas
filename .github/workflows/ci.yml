@@ -49,6 +49,16 @@ jobs:
             python /tmp/generated_pallas.py
           done
 
+      - name: Verify TTIR kernels and their parity with the Python frontend
+        run: |
+          set -euo pipefail
+          for f in examples/ttir/*.ttir; do
+            echo "=== Testing $f ==="
+            ./target/release/triton2pallas compile "$f" --target tpu-v6e --verify -o /tmp/generated_pallas.py
+            python /tmp/generated_pallas.py
+          done
+          python tests/ttir_parity.py ./target/release/triton2pallas
+
       - name: Verify tl.constexpr specialization (--const OFFSET=1) and TPU auto-retiling (--retile)
         run: |
           set -euo pipefail

@@ -75,7 +75,7 @@ impl fmt::Display for AffineExpr {
             }
             match atom {
                 AffineAtom::ProgramId(ax) => write!(f, "pid({ax})")?,
-                AffineAtom::Arange { start, end } => write!(f, "arange({start}, {end})")?,
+                AffineAtom::Arange { start, end, .. } => write!(f, "arange({start}, {end})")?,
                 AffineAtom::LoopIv(iv) => write!(f, "iv({iv})")?,
                 AffineAtom::Symbol(sym) => write!(f, "{sym}")?,
             }
