@@ -419,3 +419,102 @@ fn rejects_data_dependent_accesses_it_cannot_hoist() {
         assert!(err.contains("Non-affine memory access"), "{body}: {err}");
     }
 }
+
+/// Every part of a pointer offset must be accounted for. These all used to compile to code that
+/// read a different block than the Triton kernel does.
+#[test]
+fn rejects_offsets_that_do_not_land_on_whole_blocks() {
+    let one_d = |body: &str| {
+        format!(
+            "@triton.jit\ndef k(x_ptr, out_ptr, n, B: tl.constexpr = 128):\n    pid = tl.program_id(0)\n    r = tl.arange(0, B)\n    offs = pid * B + r\n    x = tl.zeros((B,), dtype=tl.float32)\n{body}    tl.store(out_ptr + offs, x)\n"
+        )
+    };
+    let load = |ptr: &str| one_d(&format!("    x = tl.load({ptr})\n"));
+    let edited = |src: &str, from: &str, to: &str| {
+        let out = src.replacen(from, to, 1);
+        assert_ne!(src, out, "{from}");
+        out
+    };
+    let matmul = include_str!("../examples/05_blocked_matmul.py");
+    let block_ptr = include_str!("../examples/10_block_ptr_matmul.py");
+    let offset = "offsets=(pid_m * BLOCK_M, 0)";
+
+    for (src, why) in [
+        (load("x_ptr + pid * 7 + r"), "less than one tile"),
+        (load("x_ptr + offs * 2"), "skips or reverses"),
+        (load("x_ptr + pid * B - r"), "skips or reverses"),
+        (load("x_ptr + pid * B + tl.arange(16, 144)"), "starting at 16"),
+        (
+            one_d("    x = tl.load(x_ptr + offs) + tl.load(x_ptr + r)\n"),
+            "two different blocks",
+        ),
+        (
+            one_d("    p = x_ptr + offs\n    if pid > 2:\n        p = x_ptr + r\n    x = tl.load(p)\n"),
+            "runtime `if`",
+        ),
+        (
+            one_d("    p = x_ptr + offs\n    k = 0\n    while k < 3:\n        x = x + tl.load(p)\n        p = p + B\n        k = k + 1\n"),
+            "`while` loop",
+        ),
+        (
+            one_d("    d = 0\n    for i in range(0, n, B):\n        x = x + tl.load(x_ptr + (d + r))\n        d = d + 64\n"),
+            "`64` per iteration",
+        ),
+        (
+            one_d("    p = x_ptr + r\n    for i in range(0, n, B):\n        x = x + tl.load(p)\n        p = p + B\n    x = x + tl.load(p)\n"),
+            "left over from a loop",
+        ),
+        (edited(matmul, "range(0, K", "range(128, K"), "`128`"),
+        (
+            edited(matmul, "K, BLOCK_K)", "K, 64)"),
+            "`64` per iteration",
+        ),
+        (
+            edited(block_ptr, offset, "offsets=(pid_m * 7, 0)"),
+            "whole number",
+        ),
+        (
+            edited(block_ptr, offset, "offsets=(pid_m * BLOCK_M + 5, 0)"),
+            "whole number",
+        ),
+        (
+            edited(block_ptr, offset, "offsets=(pid_m * pid_m, 0)"),
+            "offset is non-affine",
+        ),
+        (
+            edited(block_ptr, offset, "offsets=(M, 0)"),
+            "whole number",
+        ),
+        (
+            edited(block_ptr, "tl.advance(a_bp, (0, BLOCK_K))", "tl.advance(a_bp, (0, 7))"),
+            "whole number",
+        ),
+        (
+            edited(block_ptr, "base=a_ptr", "base=a_ptr + 5"),
+            "not a plain device pointer",
+        ),
+        (
+            edited(block_ptr, "strides=(stride_am,", "strides=(1,"),
+            "not row-major",
+        ),
+    ] {
+        let err = tiling_of(&src).unwrap_err();
+        assert!(err.contains(why), "expected `{why}` in: {err}\n{src}");
+    }
+}
+
+/// A loop may count blocks instead of elements: only how far the pointer moves matters.
+#[test]
+fn slices_by_iteration_rather_than_by_induction_variable() {
+    let src = include_str!("../examples/12_flash_attention.py");
+    let counted = src.replace("range(0, N_CTX, BLOCK_N)", "range(0, N_CTX // BLOCK_N)");
+    assert_ne!(src, counted);
+    for src in [src, &counted] {
+        let k = &parse_triton_module(src, "k.py").unwrap().kernels[0];
+        let rec = recover_block_specs(k).unwrap();
+        let audit = audit_tpu_constraints(k, &rec, TpuTarget::V6e, &HashMap::new()).unwrap();
+        let py = emit_pallas_module(k, &rec, &audit);
+        assert!(py.contains(" * BLOCK_N, BLOCK_N)"), "{py}");
+        assert!(py.contains("k_ptr_ref.at[pl.ds(_iter_"), "{py}");
+    }
+}

@@ -101,13 +101,14 @@ impl fmt::Display for ValueId {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AffineAtom {
     ProgramId(u8),
-    /// Index range along tile dimension `dim`. Two equally sized ranges on different dimensions
+    /// Index range along tile dimension `dim`, counted from the last. Two equally sized ranges on different dimensions
     /// (or one shared range reused for both) must stay distinct terms.
     Arange {
         start: i64,
         end: String,
         dim: usize,
     },
+    /// Iteration number (0, 1, 2, ...) of the named loop, not its induction variable.
     LoopIv(String),
     Symbol(String),
 }

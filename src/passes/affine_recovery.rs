@@ -1,8 +1,8 @@
 use crate::codegen::pallas::trace_pointer_origins;
 use crate::diagnostics::{Diagnostic, Span};
 use crate::ir::{
-    AffineAtom, AffineCoeff, AffineExpr, CarryBinding, CmpOp, DimExpr, Inst, Kernel, LoweringTier,
-    Op, ParamKind, ValueId,
+    AffineAtom, AffineCoeff, AffineExpr, CmpOp, DimExpr, Inst, Kernel, LoweringTier, Op, ParamKind,
+    ValueId,
 };
 use crate::passes::tiling::Tiling;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -80,7 +80,7 @@ pub struct AffineRecoveryResult {
 }
 
 /// Symbolic value tracked during pointer-expression and SCEV loop analysis.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum SymVal {
     /// A known device pointer parameter plus an affine offset.
     Ptr { base: String, offset: AffineExpr },
@@ -267,6 +267,10 @@ fn scale_coeff_sym(coeff: &AffineCoeff, sym: &str) -> AffineCoeff {
 
 struct RecoveryCtx<'a> {
     ptr_params: HashSet<&'a str>,
+    /// `tl.constexpr` values, for comparing strides written as names and as literals.
+    consts: HashMap<String, i64>,
+    /// Induction variables of the enclosing loops, innermost last.
+    loops: Vec<ValueId>,
     env: HashMap<ValueId, SymVal>,
     region_results: HashMap<ValueId, Vec<SymVal>>,
     specs: BTreeMap<String, BlockSpec>,
@@ -288,6 +292,15 @@ pub fn recover_block_specs(kernel: &Kernel) -> Result<AffineRecoveryResult, Diag
 
     let mut ctx = RecoveryCtx {
         ptr_params,
+        consts: kernel
+            .params
+            .iter()
+            .filter_map(|p| match p.kind {
+                ParamKind::Constexpr { default } => Some((p.name.clone(), default.unwrap_or(128))),
+                _ => None,
+            })
+            .collect(),
+        loops: Vec::new(),
         env: HashMap::new(),
         region_results: HashMap::new(),
         specs: BTreeMap::new(),
@@ -398,13 +411,14 @@ impl<'a> RecoveryCtx<'a> {
                 }
                 Op::ExpandDims { value, .. }
                 | Op::BroadcastTo { value, .. }
-                | Op::Reshape { value, .. } => eval_reshape(self.env.get(value), &inst.op),
+                | Op::Reshape { value, .. } => eval_reshape(self.env.get(value), inst),
                 Op::MakeBlockPtr {
                     base,
                     offsets,
                     block_shape,
+                    strides,
                     ..
-                } => eval_make_block_ptr(&self.env, *base, offsets, block_shape),
+                } => eval_make_block_ptr(&self.env, *base, offsets, strides, block_shape),
                 Op::Advance { ptr, offsets } => eval_advance(&self.env, *ptr, offsets),
                 Op::Add(lhs, rhs) => eval_add(self.env.get(lhs), self.env.get(rhs)),
                 Op::Sub(lhs, rhs) => eval_sub(self.env.get(lhs), self.env.get(rhs)),
@@ -448,15 +462,8 @@ impl<'a> RecoveryCtx<'a> {
                         reason: "atomic return value".into(),
                     }
                 }
-                Op::For {
-                    iv,
-                    iv_name,
-                    carries,
-                    body,
-                    yielded,
-                    ..
-                } => {
-                    self.analyze_for(inst.id, *iv, iv_name, carries, body, yielded)?;
+                Op::For { .. } => {
+                    self.analyze_for(inst)?;
                     SymVal::NonAffine {
                         base_hint: None,
                         reason: "for region result tuple".into(),
@@ -480,11 +487,12 @@ impl<'a> RecoveryCtx<'a> {
                     let merged: Vec<SymVal> = then_yield
                         .iter()
                         .zip(else_yield.iter())
-                        .map(|(t, _)| {
-                            self.env.get(t).cloned().unwrap_or(SymVal::NonAffine {
-                                base_hint: None,
-                                reason: "runtime conditional yield".into(),
-                            })
+                        .map(|(t, e)| match (self.env.get(t), self.env.get(e)) {
+                            (Some(t), Some(e)) if t == e => t.clone(),
+                            (t, _) => SymVal::NonAffine {
+                                base_hint: base_of_sym(t),
+                                reason: "value chosen by a runtime `if`".into(),
+                            },
                         })
                         .collect();
                     self.region_results.insert(inst.id, merged);
@@ -508,25 +516,22 @@ impl<'a> RecoveryCtx<'a> {
                         span: inst.span,
                     });
                     self.has_loop_carried_compute = true;
-                    for c in carries {
-                        let init_val =
-                            self.env.get(&c.init).cloned().unwrap_or(SymVal::NonAffine {
-                                base_hint: None,
-                                reason: "while carry".into(),
-                            });
-                        self.env.insert(c.block_arg, init_val);
+                    // Iterations are not counted, so only carries that never change stay known.
+                    let mut out_vals = Vec::with_capacity(carries.len());
+                    for (c, y) in carries.iter().zip(yielded) {
+                        let init = self.env.get(&c.init);
+                        let val = match init {
+                            Some(v) if *y == c.block_arg => v.clone(),
+                            _ => SymVal::NonAffine {
+                                base_hint: base_of_sym(init),
+                                reason: "value changes inside a `while` loop".into(),
+                            },
+                        };
+                        self.env.insert(c.block_arg, val.clone());
+                        out_vals.push(val);
                     }
                     self.analyze_insts(cond_body)?;
                     self.analyze_insts(body)?;
-                    let out_vals: Vec<SymVal> = yielded
-                        .iter()
-                        .map(|y| {
-                            self.env.get(y).cloned().unwrap_or(SymVal::NonAffine {
-                                base_hint: None,
-                                reason: "while yield".into(),
-                            })
-                        })
-                        .collect();
                     self.region_results.insert(inst.id, out_vals);
                     SymVal::NonAffine {
                         base_hint: None,
@@ -552,32 +557,69 @@ impl<'a> RecoveryCtx<'a> {
         Ok(())
     }
 
-    /// Pillar 2 (SCEV): Detect loop-carried pointer recurrences (`a_ptrs += BLOCK_K`,
-    /// `b_ptrs += BLOCK_K * N`, `tl.advance(ptr, (0, BLOCK_K))`) before analyzing the body.
-    fn analyze_for(
-        &mut self,
-        for_id: ValueId,
-        iv: ValueId,
-        iv_name: &str,
-        carries: &[CarryBinding],
-        body: &[Inst],
-        yielded: &[ValueId],
-    ) -> Result<(), Diagnostic> {
-        let is_matmul_k = is_pure_matmul_k_loop(body);
-        if is_matmul_k {
+    /// Express loop-carried pointers and integers as `init + iteration * step`, then analyze the
+    /// body. `AffineAtom::LoopIv` always means the iteration number 0, 1, 2, ...; the induction
+    /// variable itself is `start + iteration * step`.
+    fn analyze_for(&mut self, inst: &Inst) -> Result<(), Diagnostic> {
+        let Op::For {
+            iv,
+            iv_name,
+            start,
+            step,
+            carries,
+            body,
+            yielded,
+            ..
+        } = &inst.op
+        else {
+            unreachable!("analyze_for is only called on loops")
+        };
+        if is_pure_matmul_k_loop(body) {
             self.lift_k_loop = true;
         } else {
             self.has_loop_carried_compute = true;
         }
 
-        // Step A: Pure symbolic probe to measure per-iteration pointer delta (SCEV recurrence).
+        let iteration = AffineExpr::atom(AffineAtom::LoopIv(iv_name.clone()));
+        let times_iteration = |step: &AffineExpr| -> Option<AffineExpr> {
+            let is_invariant = step
+                .terms
+                .keys()
+                .all(|a| matches!(a, AffineAtom::Symbol(_)));
+            // A single product such as `BLOCK_K * N`; sums have no single stride to match.
+            let is_product = step.terms.len() + usize::from(step.const_offset != 0) <= 1;
+            (is_invariant && is_product).then(|| {
+                if step.is_zero() {
+                    return AffineExpr::zero();
+                }
+                let mut terms = BTreeMap::new();
+                terms.insert(
+                    AffineAtom::LoopIv(iv_name.clone()),
+                    factors_to_coeff(expr_scalar_factors(step)),
+                );
+                AffineExpr {
+                    terms,
+                    const_offset: 0,
+                }
+            })
+        };
+        let iv_val = match (self.env.get(start), self.env.get(step)) {
+            (Some(SymVal::Affine(start)), Some(SymVal::Affine(step))) => {
+                times_iteration(step).map(|i| SymVal::Affine(start.add(&i)))
+            }
+            _ => None,
+        }
+        .unwrap_or(SymVal::NonAffine {
+            base_hint: None,
+            reason: "loop start or step is not a simple value".into(),
+        });
+
+        // Step A: run the body once symbolically, with every carry starting from zero, to measure
+        // how much each one moves per iteration.
         let mut probe_env = self.env.clone();
-        probe_env.insert(
-            iv,
-            SymVal::Affine(AffineExpr::atom(AffineAtom::LoopIv(iv_name.to_string()))),
-        );
+        probe_env.insert(*iv, SymVal::Affine(iteration));
         for c in carries {
-            let probe_init = match self.env.get(&c.init) {
+            let zeroed = match self.env.get(&c.init) {
                 Some(SymVal::Ptr { base, .. }) => SymVal::Ptr {
                     base: base.clone(),
                     offset: AffineExpr::zero(),
@@ -591,96 +633,85 @@ impl<'a> RecoveryCtx<'a> {
                     block_shape: block_shape.clone(),
                     offsets: vec![AffineExpr::zero(); offsets.len()],
                 },
+                Some(SymVal::Affine(_)) => SymVal::Affine(AffineExpr::zero()),
                 Some(other) => other.clone(),
                 None => SymVal::NonAffine {
                     base_hint: None,
                     reason: "untracked loop carry".into(),
                 },
             };
-            probe_env.insert(c.block_arg, probe_init);
+            probe_env.insert(c.block_arg, zeroed);
         }
         eval_insts_pure(body, &self.ptr_params, &mut probe_env);
 
-        // Step B: Bind loop IV and SCEV-closed-form pointer carries into real env.
-        self.env.insert(
-            iv,
-            SymVal::Affine(AffineExpr::atom(AffineAtom::LoopIv(iv_name.to_string()))),
-        );
-
-        let mut final_carry_vals = Vec::with_capacity(carries.len());
-        for (c, &yield_id) in carries.iter().zip(yielded.iter()) {
-            let closed_form = match (self.env.get(&c.init), probe_env.get(&yield_id)) {
+        // Step B: bind the closed forms. A carry that moves is unknown once the loop has ended,
+        // because the number of iterations is a runtime value.
+        self.env.insert(*iv, iv_val);
+        let mut after_loop = Vec::with_capacity(carries.len());
+        for (c, yield_id) in carries.iter().zip(yielded) {
+            let init = self.env.get(&c.init);
+            let advance = |init: &AffineExpr, delta: &AffineExpr| {
+                times_iteration(delta).map(|i| init.add(&i))
+            };
+            let closed_form = match (init, probe_env.get(yield_id)) {
                 (
-                    Some(SymVal::Ptr {
-                        base,
-                        offset: init_offset,
-                    }),
+                    Some(SymVal::Ptr { base, offset }),
                     Some(SymVal::Ptr {
                         base: y_base,
                         offset: delta,
                     }),
-                ) if base == y_base && !delta.is_zero() => {
-                    let factors = expr_scalar_factors(delta);
-                    let mut terms = BTreeMap::new();
-                    terms.insert(
-                        AffineAtom::LoopIv(iv_name.to_string()),
-                        factors_to_coeff(factors),
-                    );
-                    let step_expr = AffineExpr {
-                        terms,
-                        const_offset: 0,
-                    };
-                    SymVal::Ptr {
-                        base: base.clone(),
-                        offset: init_offset.add(&step_expr),
-                    }
-                }
+                ) if base == y_base => advance(offset, delta).map(|offset| SymVal::Ptr {
+                    base: base.clone(),
+                    offset,
+                }),
                 (
                     Some(SymVal::BlockPtr {
                         base,
                         block_shape,
-                        offsets: init_offsets,
+                        offsets,
                     }),
                     Some(SymVal::BlockPtr {
                         base: y_base,
-                        offsets: delta_offsets,
+                        offsets: deltas,
                         ..
                     }),
-                ) if base == y_base => {
-                    let mut updated = init_offsets.clone();
-                    for (dim_off, delta) in updated.iter_mut().zip(delta_offsets.iter()) {
-                        if !delta.is_zero() {
-                            let factors = expr_scalar_factors(delta);
-                            let mut terms = BTreeMap::new();
-                            terms.insert(
-                                AffineAtom::LoopIv(iv_name.to_string()),
-                                factors_to_coeff(factors),
-                            );
-                            *dim_off = dim_off.add(&AffineExpr {
-                                terms,
-                                const_offset: 0,
-                            });
-                        }
-                    }
-                    SymVal::BlockPtr {
+                ) if base == y_base => offsets
+                    .iter()
+                    .zip(deltas)
+                    .map(|(o, d)| advance(o, d))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|offsets| SymVal::BlockPtr {
                         base: base.clone(),
                         block_shape: block_shape.clone(),
-                        offsets: updated,
-                    }
+                        offsets,
+                    }),
+                (Some(SymVal::Affine(init)), Some(SymVal::Affine(delta))) => {
+                    advance(init, delta).map(SymVal::Affine)
                 }
-                (Some(other), _) => other.clone(),
-                (None, _) => SymVal::NonAffine {
-                    base_hint: None,
-                    reason: "loop-carried value".into(),
-                },
-            };
-            self.env.insert(c.block_arg, closed_form.clone());
-            final_carry_vals.push(closed_form);
+                // Already unknown before the loop: keep the original explanation.
+                (Some(unknown @ SymVal::NonAffine { .. }), _) => Some(unknown.clone()),
+                _ => None,
+            }
+            .unwrap_or_else(|| SymVal::NonAffine {
+                base_hint: base_of_sym(init),
+                reason: "value changes unpredictably between loop iterations".into(),
+            });
+            after_loop.push(if init == Some(&closed_form) {
+                closed_form.clone()
+            } else {
+                SymVal::NonAffine {
+                    base_hint: base_of_sym(init),
+                    reason: "value left over from a loop with a runtime iteration count".into(),
+                }
+            });
+            self.env.insert(c.block_arg, closed_form);
         }
 
-        // Step C: Analyze body instructions with closed-form SCEV pointers.
+        // Step C: analyze the body with the closed forms.
+        self.loops.push(*iv);
         self.analyze_insts(body)?;
-        self.region_results.insert(for_id, final_carry_vals);
+        self.loops.pop();
+        self.region_results.insert(inst.id, after_loop);
         Ok(())
     }
 
@@ -692,19 +723,22 @@ impl<'a> RecoveryCtx<'a> {
     ) -> Result<(), Diagnostic> {
         match self.env.get(&ptr_id).cloned() {
             Some(SymVal::Ptr { base, offset }) => {
-                let spec = synthesize_block_spec(&base, &offset, role, span)?;
-                self.insert_or_merge_spec(spec);
-                Ok(())
+                let spec = synthesize_block_spec(&base, &offset, role, span, &self.consts)?;
+                self.add_spec(spec)
             }
             Some(SymVal::BlockPtr {
                 base,
                 block_shape,
                 offsets,
             }) => {
-                let spec =
-                    synthesize_block_spec_from_block_ptr(&base, &block_shape, &offsets, role, span);
-                self.insert_or_merge_spec(spec);
-                Ok(())
+                let spec = synthesize_block_spec_from_block_ptr(
+                    &base,
+                    &block_shape,
+                    &offsets,
+                    role,
+                    span,
+                )?;
+                self.add_spec(spec)
             }
             Some(SymVal::NonAffine { base_hint, reason }) => {
                 Err(Diagnostic::NonAffineAccess {
@@ -729,7 +763,23 @@ impl<'a> RecoveryCtx<'a> {
         }
     }
 
-    fn insert_or_merge_spec(&mut self, spec: BlockSpec) {
+    fn add_spec(&mut self, spec: BlockSpec) -> Result<(), Diagnostic> {
+        let unsupported = |reason: &str| {
+            Err(Diagnostic::UnsupportedConstruct {
+                construct: format!("access to `{}`", spec.param_name),
+                reason: reason.into(),
+                span: spec.span,
+            })
+        };
+        if self.loops.len() > 1 && spec.index_map_exprs.iter().any(|e| e == "__loop_iv__") {
+            return unsupported("Blocks that move inside nested loops are not supported");
+        }
+        // Each array gets one BlockSpec, so every access must use the same block.
+        if self.specs.get(&spec.param_name).is_some_and(|s| {
+            s.block_shape != spec.block_shape || s.index_map_exprs != spec.index_map_exprs
+        }) {
+            return unsupported("The kernel reads or writes two different blocks of this array");
+        }
         self.specs
             .entry(spec.param_name.clone())
             .and_modify(|existing| {
@@ -746,6 +796,7 @@ impl<'a> RecoveryCtx<'a> {
                 }
             })
             .or_insert(spec);
+        Ok(())
     }
 }
 
@@ -909,13 +960,14 @@ fn eval_insts_pure(insts: &[Inst], ptr_params: &HashSet<&str>, env: &mut HashMap
             }
             Op::ExpandDims { value, .. }
             | Op::BroadcastTo { value, .. }
-            | Op::Reshape { value, .. } => eval_reshape(env.get(value), &inst.op),
+            | Op::Reshape { value, .. } => eval_reshape(env.get(value), inst),
             Op::MakeBlockPtr {
                 base,
                 offsets,
                 block_shape,
+                strides,
                 ..
-            } => eval_make_block_ptr(env, *base, offsets, block_shape),
+            } => eval_make_block_ptr(env, *base, offsets, strides, block_shape),
             Op::Advance { ptr, offsets } => eval_advance(env, *ptr, offsets),
             Op::Add(lhs, rhs) => eval_add(env.get(lhs), env.get(rhs)),
             Op::Sub(lhs, rhs) => eval_sub(env.get(lhs), env.get(rhs)),
@@ -937,7 +989,8 @@ fn eval_insts_pure(insts: &[Inst], ptr_params: &HashSet<&str>, env: &mut HashMap
 }
 
 /// Track which tile dimension each `arange` varies along through unit-dimension reshapes.
-fn eval_reshape(val: Option<&SymVal>, op: &Op) -> SymVal {
+/// Dimensions count from the end, which is how NumPy broadcasting lines operands up.
+fn eval_reshape(val: Option<&SymVal>, inst: &Inst) -> SymVal {
     let non_affine = |val: Option<&SymVal>| SymVal::NonAffine {
         base_hint: base_of_sym(val),
         reason: "reshaped index is not a simple per-dimension range".into(),
@@ -945,6 +998,7 @@ fn eval_reshape(val: Option<&SymVal>, op: &Op) -> SymVal {
     let Some(val) = val else {
         return non_affine(None);
     };
+    let rank = inst.ty.tile_shape().map_or(0, <[DimExpr]>::len);
     let remap = |expr: &AffineExpr| -> Option<AffineExpr> {
         let mut terms = BTreeMap::new();
         for (atom, coeff) in &expr.terms {
@@ -952,12 +1006,15 @@ fn eval_reshape(val: Option<&SymVal>, op: &Op) -> SymVal {
                 AffineAtom::Arange { start, end, dim } => AffineAtom::Arange {
                     start: *start,
                     end: end.clone(),
-                    dim: match op {
-                        Op::ExpandDims { axis, .. } if axis <= dim => dim + 1,
+                    dim: match &inst.op {
+                        Op::ExpandDims { axis, .. } if rank.checked_sub(axis + 1)? <= *dim => {
+                            dim + 1
+                        }
                         // Only `[n] -> [1, .., n, .., 1]` keeps a range on one dimension.
                         Op::Reshape { shape, .. } => {
                             let mut wide = shape
                                 .iter()
+                                .rev()
                                 .enumerate()
                                 .filter(|(_, d)| **d != DimExpr::Const(1));
                             match (wide.next(), wide.next()) {
@@ -992,22 +1049,37 @@ fn eval_make_block_ptr(
     env: &HashMap<ValueId, SymVal>,
     base: ValueId,
     offsets: &[ValueId],
+    strides: &[ValueId],
     block_shape: &[DimExpr],
 ) -> SymVal {
     let base_name = match env.get(&base) {
-        Some(SymVal::Ptr { base, .. }) => base.clone(),
-        _ => {
+        Some(SymVal::Ptr { base, offset }) if offset.is_zero() => base.clone(),
+        other => {
             return SymVal::NonAffine {
-                base_hint: None,
-                reason: "make_block_ptr base is not a device pointer".into(),
+                base_hint: base_of_sym(other),
+                reason: "make_block_ptr base is not a plain device pointer".into(),
             }
         }
     };
+    let non_affine = |reason: &str| SymVal::NonAffine {
+        base_hint: Some(base_name.clone()),
+        reason: reason.into(),
+    };
+    let literal = |id: &ValueId| match env.get(id) {
+        Some(SymVal::Affine(e)) if e.terms.is_empty() => Some(e.const_offset),
+        _ => None,
+    };
+    if let Some((last, outer)) = strides.split_last() {
+        let last_is_contiguous = literal(last).is_none_or(|v| v == 1);
+        if !last_is_contiguous || outer.iter().any(|s| literal(s) == Some(1)) {
+            return non_affine("block pointer strides are not row-major");
+        }
+    }
     let mut off_exprs = Vec::with_capacity(offsets.len());
     for o in offsets {
         match env.get(o) {
             Some(SymVal::Affine(e)) => off_exprs.push(e.clone()),
-            _ => off_exprs.push(AffineExpr::zero()),
+            _ => return non_affine("block pointer offset is non-affine"),
         }
     }
     SymVal::BlockPtr {
@@ -1018,22 +1090,24 @@ fn eval_make_block_ptr(
 }
 
 fn eval_advance(env: &HashMap<ValueId, SymVal>, ptr: ValueId, delta_ids: &[ValueId]) -> SymVal {
+    let non_affine = |reason: &str| SymVal::NonAffine {
+        base_hint: base_of_sym(env.get(&ptr)),
+        reason: reason.into(),
+    };
     let Some(SymVal::BlockPtr {
         base,
         block_shape,
         offsets,
     }) = env.get(&ptr)
     else {
-        return SymVal::NonAffine {
-            base_hint: base_of_sym(env.get(&ptr)),
-            reason: "tl.advance target is not a block pointer".into(),
-        };
+        return non_affine("tl.advance target is not a block pointer");
     };
 
     let mut next_offsets = offsets.clone();
     for (off, delta_id) in next_offsets.iter_mut().zip(delta_ids.iter()) {
-        if let Some(SymVal::Affine(d)) = env.get(delta_id) {
-            *off = off.add(d);
+        match env.get(delta_id) {
+            Some(SymVal::Affine(d)) => *off = off.add(d),
+            _ => return non_affine("tl.advance offset is non-affine"),
         }
     }
     SymVal::BlockPtr {
@@ -1197,29 +1271,44 @@ fn synthesize_block_spec_from_block_ptr(
     offsets: &[AffineExpr],
     role: RefRole,
     span: Span,
-) -> BlockSpec {
+) -> Result<BlockSpec, Diagnostic> {
     let mut index_map_exprs = Vec::with_capacity(block_shape.len());
     let mut grid_axes = Vec::new();
 
-    for (dim_idx, _) in block_shape.iter().enumerate() {
-        if let Some(off) = offsets.get(dim_idx) {
-            if let Some(axis) = off.terms.keys().find_map(|a| match a {
-                AffineAtom::ProgramId(ax) => Some(*ax),
+    for (dim_idx, dim) in block_shape.iter().enumerate() {
+        // Each offset must be zero, or move by exactly one block per program or iteration.
+        let whole_block = normalize_factors(vec![dim.to_string()]);
+        let off = offsets.get(dim_idx);
+        let mut terms = off.into_iter().flat_map(|o| &o.terms);
+        let index = match (
+            terms.next(),
+            terms.next(),
+            off.map_or(0, |o| o.const_offset),
+        ) {
+            (None, _, 0) => Some("0".to_string()),
+            (Some((atom, coeff)), None, 0) if coeff_factors(coeff) == whole_block => match atom {
+                AffineAtom::ProgramId(axis) => {
+                    grid_axes.push(*axis);
+                    Some(format!("pid_{axis}"))
+                }
+                AffineAtom::LoopIv(_) => Some("__loop_iv__".to_string()),
                 _ => None,
-            }) {
-                grid_axes.push(axis);
-                index_map_exprs.push(format!("pid_{axis}"));
-            } else if off.terms.keys().any(|a| matches!(a, AffineAtom::LoopIv(_))) {
-                index_map_exprs.push("__loop_iv__".to_string());
-            } else {
-                index_map_exprs.push("0".to_string());
-            }
-        } else {
-            index_map_exprs.push("0".to_string());
-        }
+            },
+            _ => None,
+        };
+        let Some(index) = index else {
+            return Err(Diagnostic::NonAffineAccess {
+                ptr_expr: base.to_string(),
+                reason: format!(
+                    "the block pointer offset for dimension {dim_idx} is not a whole number of `{dim}` blocks"
+                ),
+                span,
+            });
+        };
+        index_map_exprs.push(index);
     }
 
-    BlockSpec {
+    Ok(BlockSpec {
         param_name: base.to_string(),
         role,
         memory_space: MemorySpace::Vmem,
@@ -1228,7 +1317,22 @@ fn synthesize_block_spec_from_block_ptr(
         grid_axes,
         dynamic_loop_axes: Vec::new(),
         span,
-    }
+    })
+}
+
+/// Evaluate a stride product. Runtime values count as "large": kernels pass row lengths this way.
+fn stride_value(factors: &[String], consts: &HashMap<String, i64>) -> Option<i128> {
+    const RUNTIME: i128 = 1 << 20;
+    factors.iter().try_fold(1i128, |acc, f| {
+        if f.contains('+') {
+            return None; // a sum of products has no single stride
+        }
+        let v = match f.parse::<i64>() {
+            Ok(v) => v.into(),
+            Err(_) => consts.get(f).map_or(RUNTIME, |&v| v.into()),
+        };
+        acc.checked_mul(v)
+    })
 }
 
 fn synthesize_block_spec(
@@ -1236,6 +1340,7 @@ fn synthesize_block_spec(
     offset: &AffineExpr,
     role: RefRole,
     span: Span,
+    consts: &HashMap<String, i64>,
 ) -> Result<BlockSpec, Diagnostic> {
     // An offset term that ends up in no BlockSpec dimension would silently read the wrong tile.
     let unrepresentable = |term: String| {
@@ -1257,6 +1362,9 @@ fn synthesize_block_spec(
 
     for (atom, coeff) in &offset.terms {
         match atom {
+            AffineAtom::Arange { start, .. } if *start != 0 => {
+                return Err(unrepresentable(format!("`arange` starting at {start}")));
+            }
             AffineAtom::Arange { end, dim, .. } => {
                 arange_dims.push((end.clone(), coeff_factors(coeff), *dim));
             }
@@ -1273,15 +1381,44 @@ fn synthesize_block_spec(
     arange_dims.sort_by(|a, b| {
         stride_rank(&b.1)
             .cmp(&stride_rank(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.0.cmp(&b.0))
     });
-    if arange_dims.windows(2).any(|w| w[0].2 > w[1].2) {
+    if arange_dims.windows(2).any(|w| w[0].2 < w[1].2) {
         return Err(Diagnostic::UnsupportedConstruct {
             construct: format!("transposed access on `{base}`"),
             reason: "Tile dimensions are ordered differently from the tensor's strides; load the tile untransposed and apply `tl.trans`".into(),
             span,
         });
+    }
+
+    // The tile must be contiguous along its last dimension, and rows must not overlap.
+    let misaligned = |what: &str| Diagnostic::NonAffineAccess {
+        ptr_expr: base.to_string(),
+        reason: format!("{what}, so no BlockSpec describes this tile"),
+        span,
+    };
+    if arange_dims.windows(2).any(|w| w[0].2 == w[1].2) {
+        return Err(misaligned(
+            "two index ranges vary along the same tile dimension",
+        ));
+    }
+    let mut inner_extent: i128 = 1;
+    for (pos, (end, stride, _)) in arange_dims.iter().enumerate().rev() {
+        let value = stride_value(stride, consts)
+            .ok_or_else(|| misaligned("a tile stride is a sum of several values"))?;
+        let is_last = pos + 1 == arange_dims.len();
+        let is_runtime = stride
+            .iter()
+            .any(|f| f.parse::<i64>().is_err() && !consts.contains_key(f));
+        if is_last && value != 1 && !is_runtime {
+            return Err(misaligned("the tile skips or reverses elements"));
+        }
+        if !is_last && value < inner_extent {
+            return Err(misaligned("rows of the tile overlap"));
+        }
+        let extent = stride_value(std::slice::from_ref(end), consts).unwrap_or(1);
+        inner_extent = value.saturating_mul(extent);
     }
 
     let mut block_shape = Vec::new();
@@ -1304,10 +1441,7 @@ fn synthesize_block_spec(
             matched_pids.insert(*axis);
             grid_axes.push(*axis);
             index_map_exprs.push(format!("pid_{axis}"));
-        } else if let Some(pos) = loop_iv_terms
-            .iter()
-            .position(|(_, f)| f == stride_factors || f == &expected)
-        {
+        } else if let Some(pos) = loop_iv_terms.iter().position(|(_, f)| f == &expected) {
             loop_iv_terms.remove(pos);
             index_map_exprs.push("__loop_iv__".to_string());
         } else {
@@ -1334,7 +1468,13 @@ fn synthesize_block_spec(
         .collect();
     unmatched_pids.sort_by_key(|(ax, _)| *ax);
 
-    for (axis, _) in unmatched_pids.into_iter().rev() {
+    for (axis, stride) in unmatched_pids.into_iter().rev() {
+        // This program step selects a whole row, so it must not land inside the tile.
+        if stride_value(&stride, consts).is_none_or(|v| v < inner_extent) {
+            return Err(misaligned(&format!(
+                "program_id({axis}) moves by less than one tile"
+            )));
+        }
         block_shape.insert(0, DimExpr::Const(1));
         index_map_exprs.insert(0, format!("pid_{axis}"));
         grid_axes.insert(0, axis);
