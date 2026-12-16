@@ -62,6 +62,9 @@ jobs:
       - name: Check that JAX accepts every kernel for TPU (no hardware needed)
         run: python tests/tpu_lowering.py ./target/release/triton2pallas
 
+      - name: Dry-run the TPU hardware script on CPU, against hand-written NumPy references
+        run: python tests/tpu_hardware.py ./target/release/triton2pallas --interpret
+
       - name: Verify tl.constexpr specialization (--const OFFSET=1) and automatic row retiling
         run: |
           set -euo pipefail
