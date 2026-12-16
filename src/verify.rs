@@ -36,7 +36,7 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
 
     for (idx, spec) in in_specs.iter().enumerate() {
         let shape = if spec.block_shape.len() == 2 && recovery.retiled_rows.is_some() {
-            "(64, 128)"
+            "(60, 128)"
         } else if spec.block_shape.len() == 2 && matches!(spec.block_shape[0], DimExpr::Const(1)) {
             "(8, 128)"
         } else if spec.block_shape.len() == 2 && has_hbm {

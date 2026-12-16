@@ -33,8 +33,8 @@ enum Commands {
         /// Reject non-affine accesses instead of downgrading to Tier 2 HBM refs.
         #[arg(long)]
         strict_mosaic: bool,
-        /// Auto-vectorize 1-row-per-program (1, BLOCK) kernels into TPU-native (8, BLOCK) tiles.
-        #[arg(long)]
+        /// No longer needed: one-row (1, BLOCK) kernels are always widened to (8, BLOCK) tiles.
+        #[arg(long, hide = true)]
         retile: bool,
         /// Override tl.constexpr values (repeatable, e.g. --const IS_CAUSAL=1 --const BLOCK_SIZE=128).
         #[arg(long = "const", value_parser = parse_const_kv)]
@@ -56,7 +56,7 @@ enum Commands {
         target: TpuTarget,
         #[arg(long)]
         strict_mosaic: bool,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         retile: bool,
         #[arg(long = "const", value_parser = parse_const_kv)]
         consts: Vec<(String, i64)>,
@@ -93,7 +93,7 @@ fn main() {
             input,
             target,
             strict_mosaic,
-            retile,
+            retile: _,
             consts,
             arg_names,
             verify,
@@ -118,8 +118,9 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                if retile {
-                    retile_for_tpu(&mut recovery);
+                if let Err(d) = retile_for_tpu(kernel, &mut recovery) {
+                    d.eprint(&filename, &source);
+                    std::process::exit(1);
                 }
                 let audit = match audit_tpu_constraints(kernel, &recovery, target, &const_usize) {
                     Ok(a) => a,
@@ -169,7 +170,7 @@ fn main() {
             input,
             target,
             strict_mosaic,
-            retile,
+            retile: _,
             consts,
             arg_names,
         } => {
@@ -191,8 +192,9 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                if retile {
-                    retile_for_tpu(&mut recovery);
+                if let Err(d) = retile_for_tpu(kernel, &mut recovery) {
+                    d.eprint(&filename, &source);
+                    std::process::exit(1);
                 }
                 let audit = match audit_tpu_constraints(kernel, &recovery, target, &const_usize) {
                     Ok(a) => a,

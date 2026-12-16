@@ -38,6 +38,12 @@ pub fn emit_pallas_module(
         .filter(|s| matches!(s.role, RefRole::Output | RefRole::InOut))
         .collect();
 
+    let copied_specs: Vec<&BlockSpec> = recovery
+        .specs
+        .iter()
+        .filter(|s| s.needs_vmem_copy())
+        .collect();
+
     let spec_map: HashMap<&str, &BlockSpec> = recovery
         .specs
         .iter()
@@ -110,6 +116,12 @@ pub fn emit_pallas_module(
             }
         })
         .chain(out_specs.iter().map(|s| format!("{}_ref", s.param_name)))
+        .chain(
+            copied_specs
+                .iter()
+                .map(|s| format!("{}_vmem", s.param_name)),
+        )
+        .chain((!copied_specs.is_empty()).then(|| "_dma_sem".to_string()))
         .collect();
 
     writeln!(
@@ -216,8 +228,30 @@ pub fn emit_pallas_module(
         padded_inputs = input_names.iter().map(|n| format!("_{n}_pad")).collect();
     }
 
+    // Retiled kernels consume 8 rows per program: pad the row count instead of dropping a remainder.
+    let is_row_tile = |s: &BlockSpec| {
+        recovery.retiled_rows.is_some()
+            && s.memory_space == MemorySpace::Vmem
+            && s.block_shape.len() == 2
+    };
+    let row_input = in_specs.iter().position(|s| is_row_tile(s));
+    if let (Some(rows), Some(pos)) = (recovery.retiled_rows, row_input) {
+        writeln!(out, "    _orig_rows = {}.shape[0]", input_names[pos]).unwrap();
+        writeln!(out, "    _pad = -_orig_rows % {rows}").unwrap();
+        for (i, name) in input_names.iter().enumerate() {
+            if is_row_tile(in_specs[i]) {
+                writeln!(
+                    out,
+                    "    _{name}_pad = jnp.pad({name}, ((0, _pad), (0, 0))) if _pad > 0 else {name}"
+                )
+                .unwrap();
+                padded_inputs[i] = format!("_{name}_pad");
+            }
+        }
+    }
+
     let first_call_in = padded_inputs
-        .first()
+        .get(row_input.unwrap_or(0))
         .map(String::as_str)
         .unwrap_or(first_in);
     let second_call_in = padded_inputs
@@ -325,6 +359,20 @@ pub fn emit_pallas_module(
     } else {
         writeln!(out, "        out_specs=[{}],", out_spec_strs.join(", ")).unwrap();
     }
+    if !copied_specs.is_empty() {
+        let mut scratch: Vec<String> = copied_specs
+            .iter()
+            .map(|s| {
+                format!(
+                    "pltpu.VMEM({}, {}.dtype)",
+                    fmt_shape_tuple(&s.block_shape),
+                    s.param_name
+                )
+            })
+            .collect();
+        scratch.push("pltpu.SemaphoreType.DMA".to_string());
+        writeln!(out, "        scratch_shapes=[{}],", scratch.join(", ")).unwrap();
+    }
     writeln!(
         out,
         "        compiler_params=pltpu.CompilerParams(dimension_semantics=({},)),",
@@ -334,13 +382,18 @@ pub fn emit_pallas_module(
     writeln!(out, "        interpret=interpret,").unwrap();
     writeln!(out, "    )({})", padded_inputs.join(", ")).unwrap();
 
-    if is_flat_1d {
+    if is_flat_1d || row_input.is_some() {
+        let orig = if is_flat_1d {
+            "_orig_len"
+        } else {
+            "_orig_rows"
+        };
         if out_specs.len() == 1 {
-            writeln!(out, "    return _res[:_orig_len] if _pad > 0 else _res").unwrap();
+            writeln!(out, "    return _res[:{orig}] if _pad > 0 else _res").unwrap();
         } else {
             writeln!(
                 out,
-                "    return [r[:_orig_len] for r in _res] if _pad > 0 else _res"
+                "    return [r[:{orig}] for r in _res] if _pad > 0 else _res"
             )
             .unwrap();
         }
@@ -408,6 +461,30 @@ fn format_ref_access(base: &str, ctx: &EmitCtx<'_>) -> String {
     format!("{base}_ref[...]")
 }
 
+/// Fixed-size slice of the block a loop-sliced HBM input contributes to this iteration.
+fn format_block_slices(spec: &BlockSpec, ctx: &EmitCtx<'_>) -> String {
+    let slices: Vec<String> = spec
+        .block_shape
+        .iter()
+        .enumerate()
+        .map(|(d, dim)| {
+            let dim = fmt_dim(dim);
+            let pid = spec
+                .index_map_exprs
+                .get(d)
+                .and_then(|e| e.strip_prefix("pid_"));
+            match (ctx.current_loop_iv, pid) {
+                (Some(iv), _) if spec.dynamic_loop_axes.contains(&d) => {
+                    format!("pl.ds(v{}, {dim})", iv.0)
+                }
+                (_, Some(axis)) => format!("pl.ds(pl.program_id({axis}) * {dim}, {dim})"),
+                _ => format!("pl.ds(0, {dim})"),
+            }
+        })
+        .collect();
+    slices.join(", ")
+}
+
 fn contains_side_effect(insts: &[Inst]) -> bool {
     insts.iter().any(|i| match &i.op {
         Op::Store { .. } | Op::Atomic { .. } => true,
@@ -423,7 +500,7 @@ fn contains_side_effect(insts: &[Inst]) -> bool {
 
 /// Backward liveness slice from `Store` / `Atomic` roots: identifies compute SSA ops
 /// and active loop carries while pruning dead pointer/grid arithmetic.
-fn compute_live_compute_ids(kernel: &Kernel) -> HashSet<ValueId> {
+pub(crate) fn compute_live_compute_ids(kernel: &Kernel) -> HashSet<ValueId> {
     let mut def_map: HashMap<ValueId, &Inst> = HashMap::new();
     let mut worklist: Vec<ValueId> = Vec::new();
     let mut loop_carries: Vec<(ValueId, &[CarryBinding], &[ValueId])> = Vec::new();
@@ -841,7 +918,18 @@ fn emit_body(out: &mut String, insts: &[Inst], ctx: &EmitCtx<'_>, indent: usize)
                     .get(ptr)
                     .map(String::as_str)
                     .unwrap_or("in_ptr");
-                let ref_expr = format_ref_access(base, ctx);
+                let copied = ctx.spec_map.get(base).filter(|s| s.needs_vmem_copy());
+                let ref_expr = if let Some(spec) = copied {
+                    writeln!(
+                        out,
+                        "{pad}pltpu.async_copy({base}_ref.at[{}], {base}_vmem, _dma_sem).wait()",
+                        format_block_slices(spec, ctx)
+                    )
+                    .unwrap();
+                    format!("{base}_vmem[...]")
+                } else {
+                    format_ref_access(base, ctx)
+                };
                 match (mask, other) {
                     (Some(m), Some(o)) => {
                         writeln!(
@@ -1579,7 +1667,7 @@ def liger_rms(x_ptr, x_stride, y_ptr, y_stride, w_ptr, eps, BLOCK_SIZE: tl.const
 "#;
         let module = parse_triton_module(src, "liger_rms.py").unwrap();
         let mut rec = recover_block_specs(&module.kernels[0]).unwrap();
-        retile_for_tpu(&mut rec);
+        retile_for_tpu(&module.kernels[0], &mut rec).unwrap();
         let audit =
             audit_tpu_constraints(&module.kernels[0], &rec, TpuTarget::V6e, &HashMap::new())
                 .unwrap();
@@ -1589,7 +1677,7 @@ def liger_rms(x_ptr, x_stride, y_ptr, y_stride, w_ptr, eps, BLOCK_SIZE: tl.const
         );
         let py = emit_pallas_module(&module.kernels[0], &rec, &audit);
         assert!(py.contains("pl.BlockSpec((8, BLOCK_SIZE), lambda pid_0: (pid_0, 0))"));
-        assert!(py.contains("grid=(x_ptr.shape[0] // 8,)"));
+        assert!(py.contains("grid=(_x_ptr_pad.shape[0] // 8,)"));
         assert!(py.contains("axis=-1, keepdims=True"));
     }
 
@@ -1656,8 +1744,8 @@ def flash_attn(q_ptr, k_ptr, v_ptr, out_ptr, N_CTX, HEAD_DIM: tl.constexpr = 128
         assert_eq!(audit.dimension_semantics, vec![DimSemantics::Parallel]);
         let py = emit_pallas_module(&module.kernels[0], &rec, &audit);
         assert!(py.contains("pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)"));
-        assert!(py.contains("k_ptr_ref[pl.ds("));
-        assert!(py.contains("v_ptr_ref[pl.ds("));
+        assert!(py.contains("pltpu.async_copy(k_ptr_ref.at[pl.ds("));
+        assert!(py.contains("pltpu.async_copy(v_ptr_ref.at[pl.ds("));
         assert!(py.contains("jax.lax.fori_loop("));
     }
 }

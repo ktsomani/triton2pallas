@@ -111,7 +111,7 @@ pub fn audit_tpu_constraints(
     // 4. Static SSA live-range VMEM budget estimation (double-buffered DMA + live tiles).
     let mut live_tile_bytes: usize = 0;
     for spec in &recovery.specs {
-        if spec.memory_space == MemorySpace::Hbm {
+        if spec.memory_space == MemorySpace::Hbm && !spec.needs_vmem_copy() {
             continue;
         }
         let elems: usize = spec
