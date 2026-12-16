@@ -1,0 +1,274 @@
+use std::collections::HashMap;
+use triton2pallas::codegen::pallas::emit_pallas_module;
+use triton2pallas::diagnostics::Diagnostic;
+use triton2pallas::frontend::{is_ttir, parse_triton_module, parse_ttir_module};
+use triton2pallas::ir::{DimExpr, Kernel, Op, ParamKind};
+use triton2pallas::passes::affine_recovery::{recover_block_specs, AffineRecoveryResult};
+use triton2pallas::passes::tpu_audit::audit_tpu_constraints;
+use triton2pallas::TpuTarget;
+
+macro_rules! twin {
+    ($stem:literal) => {
+        (
+            include_str!(concat!("../examples/ttir/", $stem, ".ttir")),
+            include_str!(concat!("../examples/", $stem, ".py")),
+            "",
+        )
+    };
+}
+
+/// (TTIR, the Python kernel it came from, argument names if the dump has none)
+const TWINS: &[(&str, &str, &str)] = &[
+    twin!("01_vector_add"),
+    twin!("02_fused_rmsnorm"),
+    twin!("03_fused_swiglu"),
+    twin!("04_rope"),
+    twin!("05_blocked_matmul"),
+    twin!("06_fused_softmax"),
+    twin!("07_gelu_tanh"),
+    twin!("08_layernorm_mixed_precision"),
+    twin!("09_scev_pointer_matmul"),
+    twin!("11_liger_rmsnorm_constexpr"),
+    twin!("12_flash_attention"),
+    (
+        include_str!("fixtures/older_syntax_matmul.ttir"),
+        include_str!("../examples/09_scev_pointer_matmul.py"),
+        "a_ptr,b_ptr,c_ptr,K,N",
+    ),
+];
+
+fn kernel(body: &str) -> Result<Kernel, Diagnostic> {
+    let src = format!(
+        "module {{\n  tt.func public @k(%x_ptr: !tt.ptr<f32>, %out_ptr: !tt.ptr<f32>, %n: i32) {{\n{body}\n    tt.return\n  }}\n}}\n"
+    );
+    parse_ttir_module(&src, &[]).map(|mut m| m.kernels.remove(0))
+}
+
+fn rejected(body: &str) -> String {
+    match kernel(body) {
+        Err(Diagnostic::UnsupportedConstruct { construct, .. }) => construct,
+        other => panic!("expected UnsupportedConstruct, got {other:?}"),
+    }
+}
+
+/// Per-parameter specs with `tl.constexpr` dimensions resolved to their defaults.
+fn resolved_specs(k: &Kernel, rec: &AffineRecoveryResult) -> Vec<String> {
+    let consts: HashMap<&str, i64> = k
+        .params
+        .iter()
+        .filter_map(|p| match p.kind {
+            ParamKind::Constexpr { default } => Some((p.name.as_str(), default.unwrap())),
+            _ => None,
+        })
+        .collect();
+    rec.specs
+        .iter()
+        .map(|s| {
+            let shape: Vec<i64> = s
+                .block_shape
+                .iter()
+                .map(|d| match d {
+                    DimExpr::Const(n) => *n as i64,
+                    DimExpr::Param(p) => consts[p.as_str()],
+                })
+                .collect();
+            format!(
+                "{} {:?} {:?} {shape:?} {:?} {:?}",
+                s.param_name, s.role, s.memory_space, s.index_map_exprs, s.dynamic_loop_axes
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn recovers_the_same_block_specs_as_the_python_frontend() {
+    for (ttir, py, names) in TWINS {
+        assert!(is_ttir(ttir) && !is_ttir(py));
+        let names: Vec<String> = names
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .collect();
+        let from_ttir = &parse_ttir_module(ttir, &names).unwrap().kernels[0];
+        let from_py = &parse_triton_module(py, "twin.py").unwrap().kernels[0];
+        assert_eq!(from_ttir.name, from_py.name);
+
+        let a = recover_block_specs(from_ttir).unwrap();
+        let b = recover_block_specs(from_py).unwrap();
+        assert_eq!(resolved_specs(from_ttir, &a), resolved_specs(from_py, &b));
+        assert_eq!(
+            (a.grid_rank, a.reduction_axis),
+            (b.grid_rank, b.reduction_axis)
+        );
+        let tier = |k, r| {
+            audit_tpu_constraints(k, r, TpuTarget::V6e, &HashMap::new())
+                .unwrap()
+                .tier
+        };
+        assert_eq!(tier(from_ttir, &a), tier(from_py, &b));
+    }
+}
+
+#[test]
+fn recovers_argument_names_from_locations() {
+    let src = r#"
+#loc = loc("k.py":6:0)
+tt.func public @k(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32} loc("src_ptr"(#loc)), %arg1: i32 loc("k.py":7:2)) {
+  tt.return loc(#loc)
+} loc(#loc)
+"#;
+    let k = &parse_ttir_module(src, &[]).unwrap().kernels[0];
+    let names: Vec<&str> = k.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["src_ptr", "arg1"]);
+
+    let err = parse_ttir_module(src, &["only_one".into()]).unwrap_err();
+    assert!(err.to_string().contains("takes 2 arguments"), "{err}");
+}
+
+#[test]
+fn emits_valid_python_for_non_finite_constants() {
+    let k = kernel(
+        r#"
+    %cst = arith.constant dense<0xFF800000> : tensor<128xf32>
+    %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    %p = tt.splat %x_ptr : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+    %q = tt.addptr %p, %r : tensor<128x!tt.ptr<f32>>, tensor<128xi32>
+    %x = tt.load %q : tensor<128x!tt.ptr<f32>>
+    %y = arith.maximumf %x, %cst : tensor<128xf32>
+    %o = tt.splat %out_ptr : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+    %s = tt.addptr %o, %r : tensor<128x!tt.ptr<f32>>, tensor<128xi32>
+    tt.store %s, %y : tensor<128x!tt.ptr<f32>>"#,
+    )
+    .unwrap();
+    let rec = recover_block_specs(&k).unwrap();
+    let audit = audit_tpu_constraints(&k, &rec, TpuTarget::V6e, &HashMap::new()).unwrap();
+    let py = emit_pallas_module(&k, &rec, &audit);
+    assert!(py.contains("float(\"-inf\")"), "{py}");
+}
+
+#[test]
+fn all_true_masks_are_dropped() {
+    let k = kernel(
+        r#"
+    %true = arith.constant true
+    %other = arith.constant 0.000000e+00 : f32
+    %x = tt.load %x_ptr, %true, %other : !tt.ptr<f32>
+    tt.store %out_ptr, %x : !tt.ptr<f32>"#,
+    )
+    .unwrap();
+    assert!(k.body.iter().any(|i| matches!(
+        i.op,
+        Op::Load {
+            mask: None,
+            other: None,
+            ..
+        }
+    )));
+}
+
+/// `tile[i, j] = mem[j, i]`: emitting an untransposed BlockSpec would silently be wrong.
+#[test]
+fn rejects_transposed_tile_access() {
+    let k = kernel(
+        r#"
+    %c = arith.constant dense<128> : tensor<1x128xi32>
+    %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    %col = tt.reshape %r : tensor<128xi32> -> tensor<128x1xi32>
+    %row = tt.reshape %r : tensor<128xi32> -> tensor<1x128xi32>
+    %big = arith.muli %row, %c : tensor<1x128xi32>
+    %a = tt.broadcast %col : tensor<128x1xi32> -> tensor<128x128xi32>
+    %b = tt.broadcast %big : tensor<1x128xi32> -> tensor<128x128xi32>
+    %off = arith.addi %a, %b : tensor<128x128xi32>
+    %p = tt.splat %x_ptr : !tt.ptr<f32> -> tensor<128x128x!tt.ptr<f32>>
+    %q = tt.addptr %p, %off : tensor<128x128x!tt.ptr<f32>>, tensor<128x128xi32>
+    %x = tt.load %q : tensor<128x128x!tt.ptr<f32>>"#,
+    )
+    .unwrap();
+    let err = recover_block_specs(&k).unwrap_err();
+    assert!(
+        err.to_string().contains("transposed access on `x_ptr`"),
+        "{err}"
+    );
+}
+
+/// Reduced from Triton's `test/Triton/vecadd.mlir`: the pointer advances by a runtime stride that
+/// is not a tile dimension, so a static BlockSpec would re-read the same tile every iteration.
+#[test]
+fn rejects_offsets_that_no_block_spec_can_express() {
+    let load_at = |extra: &str| {
+        let src = format!(
+            "@triton.jit\ndef k(x_ptr, n, s, B: tl.constexpr = 128):\n    p = x_ptr + tl.program_id(0) * B + tl.arange(0, B)\n{extra}"
+        );
+        let m = parse_triton_module(&src, "k.py").unwrap();
+        recover_block_specs(&m.kernels[0]).map_err(|e| e.to_string())
+    };
+    assert!(load_at("    x = tl.load(p)\n").is_ok());
+    let strided = "    for i in range(0, n, 32):\n        x = tl.load(p)\n        p += s\n";
+    for (extra, term) in [
+        (strided, "`s` per iteration of loop `i`"),
+        ("    x = tl.load(p + s)\n", "`s`"),
+        ("    x = tl.load(p + 5)\n", "`5`"),
+    ] {
+        let err = load_at(extra).unwrap_err();
+        assert!(err.contains(term), "{err}");
+    }
+}
+
+#[test]
+fn rejects_constructs_it_cannot_lower_faithfully() {
+    assert_eq!(
+        rejected(
+            r#"    %0 = tt.elementwise_inline_asm "add.f32 $0, $1, $2;" {constraints = "=f,f", pure = true} %n : i32 -> i32"#
+        ),
+        "tt.elementwise_inline_asm"
+    );
+    assert_eq!(rejected("    tt.call @helper(%n) : (i32) -> ()"), "tt.call");
+    assert_eq!(
+        rejected("    %0 = arith.cmpi ult, %n, %n : i32"),
+        "arith.cmpi ult"
+    );
+    assert_eq!(
+        rejected("    %0 = arith.constant dense<[1, 2]> : tensor<2xi32>"),
+        "arith.constant"
+    );
+    assert_eq!(
+        rejected(
+            r#"    %0 = tt.extern_elementwise %n {libname = "", libpath = "", pure = true, symbol = "__nv_erff"} : (i32) -> i32"#
+        ),
+        "tt.extern_elementwise __nv_erff"
+    );
+    // TTGIR, not TTIR
+    assert_eq!(
+        rejected("    %0 = tt.splat %n : i32 -> tensor<8xi32, #blocked>"),
+        "tensor encoding"
+    );
+    // Early return
+    assert_eq!(
+        rejected("    cf.br ^bb1\n  ^bb1:  // pred: ^bb0"),
+        "multi-block region"
+    );
+    // A combiner that is not a plain sum/max/min
+    assert_eq!(
+        rejected(
+            r#"    %v = tt.splat %n : i32 -> tensor<8xi32>
+    %0 = "tt.reduce"(%v) <{axis = 0 : i32}> ({
+    ^bb0(%a: i32, %b: i32):
+      %c = arith.muli %a, %b : i32
+      tt.reduce.return %c : i32
+    }) : (tensor<8xi32>) -> i32"#
+        ),
+        "tt.reduce"
+    );
+}
+
+#[test]
+fn malformed_input_is_an_error_and_never_a_panic() {
+    let src = TWINS[10].0;
+    for end in (0..src.len()).step_by(97) {
+        let _ = parse_ttir_module(&src[..end], &[]);
+    }
+    for (i, _) in src.match_indices(['%', '<', ':', '(', '}']).step_by(5) {
+        let cut = format!("{}{}", &src[..i], &src[i + 1..]);
+        let _ = parse_ttir_module(&cut, &[]);
+    }
+}

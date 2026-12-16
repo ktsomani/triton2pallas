@@ -1,7 +1,7 @@
 use ariadne::{Color, Label, Report, ReportKind, Source};
 use thiserror::Error;
 
-/// Byte-offset span in the input Triton Python source file.
+/// Byte-offset span in the input Triton Python or TTIR source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
     pub start: usize,
@@ -19,7 +19,7 @@ impl Span {
 
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum Diagnostic {
-    #[error("Python syntax error: {message}")]
+    #[error("Syntax error: {message}")]
     ParseError { message: String, span: Span },
 
     #[error("No @triton.jit kernel found in module")]

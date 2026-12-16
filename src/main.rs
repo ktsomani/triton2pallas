@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use triton2pallas::codegen::pallas::emit_pallas_module;
-use triton2pallas::frontend::parse_triton_module_with_consts;
+use triton2pallas::frontend::{is_ttir, parse_triton_module_with_consts, parse_ttir_module};
+use triton2pallas::ir::Module;
 use triton2pallas::passes::affine_recovery::{recover_block_specs_with_mode, retile_for_tpu};
 use triton2pallas::passes::tpu_audit::audit_tpu_constraints;
 use triton2pallas::verify::emit_verify_harness;
@@ -22,9 +23,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Lower a @triton.jit kernel file into a runnable JAX/Pallas module.
+    /// Lower a @triton.jit kernel file or a TTIR dump into a runnable JAX/Pallas module.
     Compile {
-        /// Path to the Triton Python source file.
+        /// Path to the Triton Python source file, or a textual TTIR dump.
         input: PathBuf,
         /// Target Cloud TPU generation for VMEM & alignment checks.
         #[arg(long, value_enum, default_value_t = TpuTarget::V6e)]
@@ -38,6 +39,9 @@ enum Commands {
         /// Override tl.constexpr values (repeatable, e.g. --const IS_CAUSAL=1 --const BLOCK_SIZE=128).
         #[arg(long = "const", value_parser = parse_const_kv)]
         consts: Vec<(String, i64)>,
+        /// Comma-separated kernel argument names, for TTIR that prints them as %arg0, %arg1, ...
+        #[arg(long, value_delimiter = ',')]
+        arg_names: Vec<String>,
         /// Append an IR-driven CPU verification harness (interpret=True).
         #[arg(long)]
         verify: bool,
@@ -56,12 +60,18 @@ enum Commands {
         retile: bool,
         #[arg(long = "const", value_parser = parse_const_kv)]
         consts: Vec<(String, i64)>,
+        /// Comma-separated kernel argument names, for TTIR that prints them as %arg0, %arg1, ...
+        #[arg(long, value_delimiter = ',')]
+        arg_names: Vec<String>,
     },
     /// Dump the typed SSA TileIR after tl.constexpr partial evaluation.
     Ir {
         input: PathBuf,
         #[arg(long = "const", value_parser = parse_const_kv)]
         consts: Vec<(String, i64)>,
+        /// Comma-separated kernel argument names, for TTIR that prints them as %arg0, %arg1, ...
+        #[arg(long, value_delimiter = ',')]
+        arg_names: Vec<String>,
     },
 }
 
@@ -85,6 +95,7 @@ fn main() {
             strict_mosaic,
             retile,
             consts,
+            arg_names,
             verify,
             out,
         } => {
@@ -96,13 +107,7 @@ fn main() {
                 .map(|(k, &v)| (k.clone(), v as usize))
                 .collect();
 
-            let module = match parse_triton_module_with_consts(&source, &filename, &const_i64) {
-                Ok(m) => m,
-                Err(d) => {
-                    d.eprint(&filename, &source);
-                    std::process::exit(1);
-                }
-            };
+            let module = load_module(&source, &filename, &const_i64, &arg_names);
 
             let mut full_py = String::new();
             for kernel in &module.kernels {
@@ -166,6 +171,7 @@ fn main() {
             strict_mosaic,
             retile,
             consts,
+            arg_names,
         } => {
             let (filename, source) = read_source(&input);
             let const_i64: HashMap<String, i64> = consts.into_iter().collect();
@@ -175,13 +181,7 @@ fn main() {
                 .map(|(k, &v)| (k.clone(), v as usize))
                 .collect();
 
-            let module = match parse_triton_module_with_consts(&source, &filename, &const_i64) {
-                Ok(m) => m,
-                Err(d) => {
-                    d.eprint(&filename, &source);
-                    std::process::exit(1);
-                }
-            };
+            let module = load_module(&source, &filename, &const_i64, &arg_names);
 
             for kernel in &module.kernels {
                 let mut recovery = match recover_block_specs_with_mode(kernel, strict_mosaic) {
@@ -233,18 +233,44 @@ fn main() {
                 }
             }
         }
-        Commands::Ir { input, consts } => {
+        Commands::Ir {
+            input,
+            consts,
+            arg_names,
+        } => {
             let (filename, source) = read_source(&input);
             let const_i64: HashMap<String, i64> = consts.into_iter().collect();
-            match parse_triton_module_with_consts(&source, &filename, &const_i64) {
-                Ok(m) => print!("{m}"),
-                Err(d) => {
-                    d.eprint(&filename, &source);
-                    std::process::exit(1);
-                }
-            }
+            let module = load_module(&source, &filename, &const_i64, &arg_names);
+            print!("{module}");
         }
     }
+}
+
+/// Parse Python or TTIR (detected from the content), exiting with a diagnostic on failure.
+fn load_module(
+    source: &str,
+    filename: &str,
+    consts: &HashMap<String, i64>,
+    arg_names: &[String],
+) -> Module {
+    let ttir = is_ttir(source);
+    if ttir && !consts.is_empty() {
+        eprintln!("--const does not apply to TTIR: tl.constexpr values are already baked in. Re-dump the kernel with the values you want.");
+        std::process::exit(1);
+    }
+    if !ttir && !arg_names.is_empty() {
+        eprintln!("--arg-names only applies to TTIR input");
+        std::process::exit(1);
+    }
+    let parsed = if ttir {
+        parse_ttir_module(source, arg_names)
+    } else {
+        parse_triton_module_with_consts(source, filename, consts)
+    };
+    parsed.unwrap_or_else(|d| {
+        d.eprint(filename, source);
+        std::process::exit(1);
+    })
 }
 
 fn read_source(path: &PathBuf) -> (String, String) {

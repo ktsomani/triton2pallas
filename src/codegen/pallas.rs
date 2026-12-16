@@ -1,4 +1,6 @@
-use crate::ir::{AtomicKind, CarryBinding, DimExpr, Inst, Kernel, Op, ParamKind, ValueId};
+use crate::ir::{
+    AtomicKind, CarryBinding, DType, DimExpr, Inst, IrType, Kernel, Op, ParamKind, ValueId,
+};
 use crate::passes::affine_recovery::{AffineRecoveryResult, BlockSpec, MemorySpace, RefRole};
 use crate::passes::tpu_audit::TpuAuditReport;
 use std::collections::{HashMap, HashSet};
@@ -645,11 +647,16 @@ fn collect_carry_maps(
 ) {
     for inst in insts {
         match &inst.op {
-            Op::For { carries, body, .. } => {
+            Op::For {
+                carries,
+                body,
+                yielded,
+                ..
+            } => {
                 let mut m = HashMap::new();
                 let mut next = 0;
-                for (orig_idx, c) in carries.iter().enumerate() {
-                    if live_ids.contains(&c.init) {
+                for (orig_idx, (c, y)) in carries.iter().zip(yielded).enumerate() {
+                    if live_ids.contains(&c.init) && live_ids.contains(y) {
                         m.insert(orig_idx, next);
                         next += 1;
                     }
@@ -912,7 +919,7 @@ fn emit_body(out: &mut String, insts: &[Inst], ctx: &EmitCtx<'_>, indent: usize)
                 emitted_any = true;
             }
             Op::ConstFloat(v) => {
-                writeln!(out, "{pad}v{} = {v:?}", inst.id.0).unwrap();
+                writeln!(out, "{pad}v{} = {}", inst.id.0, py_float(*v)).unwrap();
                 emitted_any = true;
             }
             Op::ConstBool(b) => {
@@ -1105,14 +1112,8 @@ fn emit_body(out: &mut String, insts: &[Inst], ctx: &EmitCtx<'_>, indent: usize)
                 emitted_any = true;
             }
             Op::Cast { value, to } => {
-                writeln!(
-                    out,
-                    "{pad}v{} = v{}.astype({})",
-                    inst.id.0,
-                    value.0,
-                    to.jnp_dtype()
-                )
-                .unwrap();
+                let rhs = py_cast(&format!("v{}", value.0), &inst.ty, *to);
+                writeln!(out, "{pad}v{} = {rhs}", inst.id.0).unwrap();
                 emitted_any = true;
             }
             Op::Where { cond, x, y } => {
@@ -1337,7 +1338,7 @@ fn emit_for_region(
     let active: Vec<(&CarryBinding, ValueId)> = carries
         .iter()
         .zip(yielded.iter().copied())
-        .filter(|(c, _)| ctx.live_ids.contains(&c.init))
+        .filter(|(c, y)| ctx.live_ids.contains(&c.init) && ctx.live_ids.contains(y))
         .collect();
 
     writeln!(
@@ -1499,6 +1500,23 @@ fn emit_while_region(
             init_tuple.join(", ")
         )
         .unwrap();
+    }
+}
+
+/// Python literal for a float, including the non-finite values reductions start from.
+pub(crate) fn py_float(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:?}")
+    } else {
+        format!("float(\"{v}\")")
+    }
+}
+
+/// Scalars may be plain Python numbers, which have no `.astype`.
+pub(crate) fn py_cast(name: &str, ty: &IrType, to: DType) -> String {
+    match ty {
+        IrType::Scalar(_) => format!("jnp.asarray({name}, dtype={})", to.jnp_dtype()),
+        _ => format!("{name}.astype({})", to.jnp_dtype()),
     }
 }
 

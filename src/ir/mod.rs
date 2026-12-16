@@ -101,7 +101,13 @@ impl fmt::Display for ValueId {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AffineAtom {
     ProgramId(u8),
-    Arange { start: i64, end: String },
+    /// Index range along tile dimension `dim`. Two equally sized ranges on different dimensions
+    /// (or one shared range reused for both) must stay distinct terms.
+    Arange {
+        start: i64,
+        end: String,
+        dim: usize,
+    },
     LoopIv(String),
     Symbol(String),
 }
