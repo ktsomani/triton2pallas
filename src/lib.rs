@@ -27,11 +27,11 @@ impl TpuTarget {
         }
     }
 
-    /// Per-core VMEM capacity in bytes (16 MiB for v5e, 32 MiB for v5p / v6e).
+    /// Per-core VMEM capacity in bytes, as listed in JAX's `pallas/mosaic/tpu_info.py`.
     pub fn vmem_bytes(self) -> usize {
         match self {
-            TpuTarget::V5e => 16 * 1024 * 1024,
-            TpuTarget::V5p | TpuTarget::V6e => 32 * 1024 * 1024,
+            TpuTarget::V5e | TpuTarget::V6e => 128 * 1024 * 1024,
+            TpuTarget::V5p => 64 * 1024 * 1024,
         }
     }
 }

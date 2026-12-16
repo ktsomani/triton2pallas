@@ -65,7 +65,7 @@ jobs:
       - name: Dry-run the TPU hardware script on CPU, against hand-written NumPy references
         run: python tests/tpu_hardware.py ./target/release/triton2pallas --interpret
 
-      - name: Verify tl.constexpr specialization (--const OFFSET=1) and automatic row retiling
+      - name: Verify tl.constexpr specialization (--const OFFSET=1) and automatic row tiling
         run: |
           set -euo pipefail
           ./target/release/triton2pallas compile examples/11_liger_rmsnorm_constexpr.py \

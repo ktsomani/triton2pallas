@@ -4,8 +4,8 @@
     python tests/tpu_hardware.py path/to/triton2pallas --interpret  # CPU dry run, no timings
 
 References are written by hand below and evaluated in float64 NumPy, so they share no code with the
-compiler. TPUs multiply float32 matrices at reduced precision by default, so matmul kernels get a
-looser tolerance; the error of plain JAX on the same inputs is printed next to ours for comparison.
+compiler. TPUs multiply float32 matrices at reduced precision by default, so results are checked at
+full precision, where every kernel must be accurate. Timings use the default precision.
 """
 import argparse
 import statistics
@@ -85,7 +85,7 @@ REFERENCES = {
     "13": matmul,
     "14": lambda xp, x, idx, scale: x[idx] * scale,
 }
-USES_MATMUL = {"05", "09", "10", "12", "13"}
+TOLERANCE = 1e-4
 
 
 def rel_error(got, want):
@@ -116,26 +116,26 @@ def check(compiler, path, interpret):
     kernel = load(compiler, path)
     run = jax.jit(lambda *a: kernel(*a, interpret=interpret))
     plain = jax.jit(lambda *a: REFERENCES[number](jnp, *a))
-    tolerance = 1e-2 if number in USES_MATMUL else 1e-4
 
     def errors(shapes):
         args = make_inputs(stem, shapes)
         exact = [np.asarray(a, np.float64 if a.dtype == jnp.float32 else None) for a in args]
         want = REFERENCES[number](np, *exact)
-        out = run(*args)
+        with jax.default_matmul_precision("highest"):
+            out, baseline = run(*args), plain(*args)
         if not interpret:
             platforms = {d.platform for leaf in jax.tree.leaves(out) for d in leaf.devices()}
             assert platforms == {"tpu"}, f"ran on {platforms}"
         ours = rel_error(out, want)
-        assert ours < tolerance, f"relative error {ours:.1e} exceeds {tolerance:.0e} for {shapes}"
-        return args, ours, rel_error(plain(*args), want)
+        assert ours < TOLERANCE, f"relative error {ours:.1e} exceeds {TOLERANCE:.0e} for {shapes}"
+        return args, ours, rel_error(baseline, want)
 
-    # Small shapes include lengths that need padding.
+    # Small shapes include lengths that need padding; large ones use several programs.
     _, ours, baseline = errors(CASES.get(stem, MATMUL))
-    if interpret:
-        return f"PASS  err {ours:.1e} (plain JAX {baseline:.1e})"
     args, big_ours, big_baseline = errors(BENCH[stem])
     ours, baseline = max(ours, big_ours), max(baseline, big_baseline)
+    if interpret:
+        return f"PASS  err {ours:.1e} (plain JAX {baseline:.1e})"
     ours_ms, plain_ms = median_ms(run, args), median_ms(plain, args)
     return (
         f"PASS  err {ours:.1e} (plain JAX {baseline:.1e})  "

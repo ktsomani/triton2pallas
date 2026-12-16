@@ -1,6 +1,8 @@
+use crate::codegen::pallas::compute_live_compute_ids;
 use crate::diagnostics::Diagnostic;
 use crate::ir::{DimExpr, Inst, IrType, Kernel, LoweringTier, Op, ParamKind, ValueId};
 use crate::passes::affine_recovery::{AffineRecoveryResult, MemorySpace, RefRole};
+use crate::passes::tiling::{Tiling, MATMUL_BLOCKS, ROWS};
 use crate::TpuTarget;
 use std::collections::HashMap;
 
@@ -33,6 +35,24 @@ pub struct TpuAuditReport {
 const DEFAULT_SYMBOLIC_BLOCK: usize = 128;
 const DOUBLE_BUFFER_FACTOR: usize = 2;
 
+/// Audit the kernel, shrinking automatically chosen tiles until they use at most half of VMEM.
+pub fn fit_and_audit(
+    kernel: &Kernel,
+    recovery: &mut AffineRecoveryResult,
+    target: TpuTarget,
+    constexpr_overrides: &HashMap<String, usize>,
+) -> Result<TpuAuditReport, Diagnostic> {
+    loop {
+        let report = audit_tpu_constraints(kernel, recovery, target, constexpr_overrides);
+        let fits = report
+            .as_ref()
+            .is_ok_and(|r| r.peak_vmem_bytes <= r.vmem_limit_bytes / 2);
+        if fits || !recovery.tiling.as_mut().is_some_and(Tiling::shrink) {
+            return report;
+        }
+    }
+}
+
 pub fn audit_tpu_constraints(
     kernel: &Kernel,
     recovery: &AffineRecoveryResult,
@@ -49,6 +69,30 @@ pub fn audit_tpu_constraints(
     }
     for (k, v) in constexpr_overrides {
         const_dims.insert(k.clone(), *v);
+    }
+
+    // Sizes the generated wrapper will pick for large inputs.
+    let specs = recovery.tiled_specs();
+    let mut programs_per_tile = 1;
+    match &recovery.tiling {
+        Some(Tiling::Rows {
+            block, max_elems, ..
+        }) => {
+            let rows = (max_elems / resolve_dim(block, &const_dims)).next_multiple_of(8);
+            const_dims.insert(ROWS.to_string(), rows.max(8));
+            programs_per_tile = rows.max(8);
+        }
+        Some(Tiling::Matmul { blocks, max_side }) => {
+            let mut growth = 1;
+            for (name, block) in MATMUL_BLOCKS.iter().zip(blocks) {
+                let size = resolve_dim(block, &const_dims);
+                let factor = (max_side / size).max(1);
+                const_dims.insert(name.to_string(), size * factor);
+                growth = growth.max(factor);
+            }
+            programs_per_tile = growth * growth;
+        }
+        None => {}
     }
 
     // 1. Determine overall 3-Tier lowering classification from recovery findings.
@@ -68,7 +112,7 @@ pub fn audit_tpu_constraints(
 
     // 2. Infer `dimension_semantics` ("parallel" vs "arbitrary") per TPU grid axis.
     let mut dimension_semantics = vec![DimSemantics::Parallel; recovery.grid_rank];
-    for spec in &recovery.specs {
+    for spec in &specs {
         if matches!(spec.role, RefRole::InOut) {
             dimension_semantics.fill(DimSemantics::Arbitrary);
         } else if matches!(spec.role, RefRole::Output) {
@@ -81,7 +125,7 @@ pub fn audit_tpu_constraints(
     }
 
     // 3. Audit TPU 8x128 tile geometry for VMEM-resident BlockSpecs.
-    for spec in &recovery.specs {
+    for spec in &specs {
         if spec.memory_space == MemorySpace::Hbm {
             continue;
         }
@@ -110,7 +154,7 @@ pub fn audit_tpu_constraints(
 
     // 4. Static SSA live-range VMEM budget estimation (double-buffered DMA + live tiles).
     let mut live_tile_bytes: usize = 0;
-    for spec in &recovery.specs {
+    for spec in &specs {
         if spec.memory_space == MemorySpace::Hbm && !spec.needs_vmem_copy() {
             continue;
         }
@@ -121,8 +165,9 @@ pub fn audit_tpu_constraints(
             .product();
         live_tile_bytes = live_tile_bytes.saturating_add(elems.saturating_mul(4));
     }
-    live_tile_bytes =
-        live_tile_bytes.saturating_add(compute_peak_live_tile_bytes(&kernel.body, &const_dims));
+    live_tile_bytes = live_tile_bytes.saturating_add(
+        compute_peak_live_tile_bytes(kernel, &const_dims).saturating_mul(programs_per_tile),
+    );
 
     let peak_vmem_bytes = live_tile_bytes.saturating_mul(DOUBLE_BUFFER_FACTOR);
     let vmem_limit_bytes = target.vmem_bytes();
@@ -155,9 +200,13 @@ fn resolve_dim(dim: &DimExpr, const_dims: &HashMap<String, usize>) -> usize {
     }
 }
 
-fn compute_peak_live_tile_bytes(insts: &[Inst], const_dims: &HashMap<String, usize>) -> usize {
+/// Peak size of the tiles the kernel computes with. Pointer and index arithmetic that only feeds
+/// `BlockSpec`s never reaches the TPU.
+fn compute_peak_live_tile_bytes(kernel: &Kernel, const_dims: &HashMap<String, usize>) -> usize {
+    let live = compute_live_compute_ids(kernel);
     let mut flat: Vec<&Inst> = Vec::new();
-    flatten_insts(insts, &mut flat);
+    flatten_insts(&kernel.body, &mut flat);
+    flat.retain(|i| live.contains(&i.id));
 
     let mut def_pos: HashMap<ValueId, (usize, usize)> = HashMap::new();
     let mut last_use: HashMap<ValueId, usize> = HashMap::new();

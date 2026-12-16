@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use triton2pallas::codegen::pallas::emit_pallas_module;
 use triton2pallas::frontend::{is_ttir, parse_triton_module_with_consts, parse_ttir_module};
 use triton2pallas::ir::{Kernel, Module};
-use triton2pallas::passes::affine_recovery::{recover_block_specs, retile_for_tpu};
+use triton2pallas::passes::affine_recovery::recover_block_specs;
 use triton2pallas::passes::gather_hoist::hoist_gathers;
-use triton2pallas::passes::tpu_audit::audit_tpu_constraints;
+use triton2pallas::passes::tiling::tile_for_tpu;
+use triton2pallas::passes::tpu_audit::fit_and_audit;
 use triton2pallas::verify::emit_verify_harness;
 use triton2pallas::TpuTarget;
 
@@ -34,7 +35,7 @@ enum Commands {
         /// Reject indirect gathers instead of running the lookup in JAX before the kernel.
         #[arg(long)]
         strict_mosaic: bool,
-        /// No longer needed: one-row (1, BLOCK) kernels are always widened to (8, BLOCK) tiles.
+        /// No longer needed: kernels always use TPU-sized tiles where that is safe.
         #[arg(long, hide = true)]
         retile: bool,
         /// Override tl.constexpr values (repeatable, e.g. --const IS_CAUSAL=1 --const BLOCK_SIZE=128).
@@ -119,11 +120,11 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                if let Err(d) = retile_for_tpu(kernel, &mut recovery) {
+                if let Err(d) = tile_for_tpu(kernel, &mut recovery) {
                     d.eprint(&filename, &source);
                     std::process::exit(1);
                 }
-                let audit = match audit_tpu_constraints(kernel, &recovery, target, &const_usize) {
+                let audit = match fit_and_audit(kernel, &mut recovery, target, &const_usize) {
                     Ok(a) => a,
                     Err(d) => {
                         d.eprint(&filename, &source);
@@ -193,11 +194,11 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                if let Err(d) = retile_for_tpu(kernel, &mut recovery) {
+                if let Err(d) = tile_for_tpu(kernel, &mut recovery) {
                     d.eprint(&filename, &source);
                     std::process::exit(1);
                 }
-                let audit = match audit_tpu_constraints(kernel, &recovery, target, &const_usize) {
+                let audit = match fit_and_audit(kernel, &mut recovery, target, &const_usize) {
                     Ok(a) => a,
                     Err(d) => {
                         d.eprint(&filename, &source);
@@ -224,7 +225,7 @@ fn main() {
                     "  VMEM Peak:  {} B / {} B ({:.2}%)",
                     audit.peak_vmem_bytes, audit.vmem_limit_bytes, audit.vmem_utilization_pct
                 );
-                for spec in &recovery.specs {
+                for spec in &recovery.tiled_specs() {
                     println!(
                         "  BlockSpec:  {} ({:?}, {:?}) shape={:?} idx={:?}",
                         spec.param_name,
