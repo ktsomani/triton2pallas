@@ -6,6 +6,7 @@ use triton2pallas::ir::{DimExpr, Kernel, Op, ParamKind};
 use triton2pallas::passes::affine_recovery::{
     recover_block_specs, retile_for_tpu, AffineRecoveryResult,
 };
+use triton2pallas::passes::gather_hoist::hoist_gathers;
 use triton2pallas::passes::tpu_audit::audit_tpu_constraints;
 use triton2pallas::TpuTarget;
 
@@ -32,6 +33,7 @@ const TWINS: &[(&str, &str, &str)] = &[
     twin!("09_scev_pointer_matmul"),
     twin!("11_liger_rmsnorm_constexpr"),
     twin!("12_flash_attention"),
+    twin!("14_masked_gather"),
     (
         include_str!("fixtures/older_syntax_matmul.ttir"),
         include_str!("../examples/09_scev_pointer_matmul.py"),
@@ -91,8 +93,8 @@ fn recovers_the_same_block_specs_as_the_python_frontend() {
             .filter(|n| !n.is_empty())
             .map(String::from)
             .collect();
-        let from_ttir = &parse_ttir_module(ttir, &names).unwrap().kernels[0];
-        let from_py = &parse_triton_module(py, "twin.py").unwrap().kernels[0];
+        let from_ttir = &hoist_gathers(&parse_ttir_module(ttir, &names).unwrap().kernels[0]);
+        let from_py = &hoist_gathers(&parse_triton_module(py, "twin.py").unwrap().kernels[0]);
         assert_eq!(from_ttir.name, from_py.name);
 
         let a = recover_block_specs(from_ttir).unwrap();
@@ -300,5 +302,76 @@ fn refuses_to_retile_kernels_whose_meaning_would_change() {
     ] {
         let err = retile(&body).unwrap_err();
         assert!(err.contains(why), "{body}: {err}");
+    }
+}
+
+/// Run the gather pass and affine recovery on a 1D kernel body.
+fn recover_gather(body: &str, hoist: bool) -> Result<Vec<String>, String> {
+    let src = format!(
+        "@triton.jit\ndef k(x_ptr, i_ptr, j_ptr, out_ptr, n, B: tl.constexpr = 128):\n    offs = tl.program_id(0) * B + tl.arange(0, B)\n    mask = offs < n\n{body}"
+    );
+    let k = parse_triton_module(&src, "k.py").unwrap().kernels.remove(0);
+    let k = if hoist { hoist_gathers(&k) } else { k };
+    recover_block_specs(&k).map_err(|e| e.to_string())?;
+    Ok(k.gathers
+        .iter()
+        .map(|g| format!("{} = {}[{}]", g.name, g.table, g.index))
+        .collect())
+}
+
+#[test]
+fn hoists_gathers_whose_index_is_computed_from_loaded_values() {
+    let store = "    tl.store(out_ptr + offs, x)\n";
+    for (load, want) in [
+        (
+            "    x = tl.load(x_ptr + tl.load(i_ptr + offs))\n",
+            vec!["x_ptr_at_0 = x_ptr[i_ptr]"],
+        ),
+        (
+            "    x = tl.load(x_ptr + tl.load(i_ptr + offs) * 4 + tl.load(j_ptr + offs))\n",
+            // `x_ptr + a + b` is not `table + index`; see the parenthesized form below.
+            vec![],
+        ),
+        (
+            "    x = tl.load(x_ptr + (tl.load(i_ptr + offs) * 4 + tl.load(j_ptr + offs)))\n",
+            vec!["x_ptr_at_0 = x_ptr[((i_ptr * 4) + j_ptr)]"],
+        ),
+        (
+            "    x = tl.load(x_ptr + tl.load(j_ptr + tl.load(i_ptr + offs)))\n",
+            vec![
+                "j_ptr_at_0 = j_ptr[i_ptr]",
+                "x_ptr_at_1 = x_ptr[j_ptr_at_0]",
+            ],
+        ),
+    ] {
+        let got = recover_gather(&format!("{load}{store}"), true);
+        if want.is_empty() {
+            assert!(got.unwrap_err().contains("Non-affine memory access"));
+        } else {
+            assert_eq!(got.unwrap(), want);
+        }
+        assert!(recover_gather(&format!("{load}{store}"), false).is_err());
+    }
+}
+
+/// These used to compile to code that ignored the index and returned wrong values.
+#[test]
+fn rejects_data_dependent_accesses_it_cannot_hoist() {
+    for body in [
+        // scatter
+        "    i = tl.load(i_ptr + offs)\n    tl.store(out_ptr + i, tl.load(x_ptr + offs))\n",
+        // index also depends on the position
+        "    i = tl.load(i_ptr + offs)\n    tl.store(out_ptr + offs, tl.load(x_ptr + (i + offs)))\n",
+        // the gather would use `other` as an index where the index load is masked off
+        "    i = tl.load(i_ptr + offs, mask=mask, other=0)\n    tl.store(out_ptr + offs, tl.load(x_ptr + i))\n",
+        // the table changes before it is read
+        "    i = tl.load(i_ptr + offs)\n    tl.store(x_ptr + offs, i)\n    tl.store(out_ptr + offs, tl.load(x_ptr + i))\n",
+        // index arrays tiled differently
+        "    i = tl.load(i_ptr + offs) + tl.load(j_ptr + tl.arange(0, B))\n    tl.store(out_ptr + offs, tl.load(x_ptr + i))\n",
+        // not a gather, but just as unaddressable
+        "    p = tl.program_id(0)\n    tl.store(out_ptr + offs, tl.load(x_ptr + p * p + tl.arange(0, B)))\n",
+    ] {
+        let err = recover_gather(body, true).unwrap_err();
+        assert!(err.contains("Non-affine memory access"), "{body}: {err}");
     }
 }

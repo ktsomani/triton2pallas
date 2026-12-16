@@ -10,10 +10,9 @@ import sys
 from pathlib import Path
 
 import jax
-import jax.numpy as jnp
 from jax._src.pallas.mosaic import tpu_info
 
-from ttir_parity import CASES, EXAMPLES, MATMUL, load
+from ttir_parity import CASES, EXAMPLES, MATMUL, load, make_inputs
 
 SHAPES = {**CASES, "10_block_ptr_matmul": MATMUL}
 DEVICES = ["TPU v5 lite", "TPU v5p", "TPU v6 lite"]
@@ -27,7 +26,7 @@ def main():
     paths = sorted(EXAMPLES.glob("*.py")) + sorted((EXAMPLES / "ttir").glob("*.ttir"))
     for path in paths:
         kernel = load(compiler, path)
-        args = [jnp.ones(shape, jnp.float32) for shape in SHAPES[path.stem]]
+        args = make_inputs(path.stem, SHAPES[path.stem])
         for device in DEVICES:
             tpu_info.get_device_kind = lambda device=device: device
             jax.clear_caches()

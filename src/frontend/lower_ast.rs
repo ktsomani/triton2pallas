@@ -1708,6 +1708,7 @@ fn lower_kernel(
     Ok(Kernel {
         name: func.name.to_string(),
         params,
+        gathers: Vec::new(),
         body: lowerer.insts,
         span: span_of(func),
     })

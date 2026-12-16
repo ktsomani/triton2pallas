@@ -1,5 +1,5 @@
 use crate::ir::{
-    AtomicKind, CarryBinding, DType, DimExpr, Inst, IrType, Kernel, Op, ParamKind, ValueId,
+    AtomicKind, CarryBinding, DType, DimExpr, Gather, Inst, IrType, Kernel, Op, ParamKind, ValueId,
 };
 use crate::passes::affine_recovery::{AffineRecoveryResult, BlockSpec, MemorySpace, RefRole};
 use crate::passes::tpu_audit::TpuAuditReport;
@@ -91,7 +91,7 @@ pub fn emit_pallas_module(
         })
         .collect();
 
-    let mut wrapper_args = input_names.clone();
+    let mut wrapper_args = signature_inputs(kernel, recovery);
     wrapper_args.extend(scalar_param_specs.iter().map(|(s, _)| s.clone()));
     wrapper_args.extend(constexpr_params);
     wrapper_args.push("interpret=False".to_string());
@@ -103,6 +103,10 @@ pub fn emit_pallas_module(
             writeln!(out, "    if {} is None:", p.name).unwrap();
             writeln!(out, "        {} = {first_in_for_sig}.shape[0]", p.name).unwrap();
         }
+    }
+
+    for g in &kernel.gathers {
+        writeln!(out, "    {}", gather_stmt(g)).unwrap();
     }
 
     // Kernel Ref arguments: InOut params get separate `_init_ref` (in) and `_ref` (out).
@@ -333,12 +337,25 @@ pub fn emit_pallas_module(
         format!("{first_call_in}.shape")
     };
 
+    // Index arrays are integers, so take the output dtype from the first input holding values.
+    let is_index = |name: &str| {
+        kernel
+            .gathers
+            .iter()
+            .any(|g| g.sources.iter().any(|s| s == name))
+    };
+    let dtype_in = input_names
+        .iter()
+        .position(|n| !is_index(n))
+        .filter(|_| !kernel.gathers.is_empty())
+        .map_or(first_call_in, |i| padded_inputs[i].as_str());
+
     let out_shape_str = if out_specs.len() == 1 {
-        format!("jax.ShapeDtypeStruct({out_shape_expr}, {first_call_in}.dtype)")
+        format!("jax.ShapeDtypeStruct({out_shape_expr}, {dtype_in}.dtype)")
     } else {
         let items: Vec<String> = out_specs
             .iter()
-            .map(|_| format!("jax.ShapeDtypeStruct({out_shape_expr}, {first_call_in}.dtype)"))
+            .map(|_| format!("jax.ShapeDtypeStruct({out_shape_expr}, {dtype_in}.dtype)"))
             .collect();
         format!("[{}]", items.join(", "))
     };
@@ -402,6 +419,33 @@ pub fn emit_pallas_module(
     }
 
     out
+}
+
+/// Arrays the generated function takes: kernel inputs, with each pre-gathered input replaced by
+/// the table it is read from.
+pub(crate) fn signature_inputs(kernel: &Kernel, recovery: &AffineRecoveryResult) -> Vec<String> {
+    let is_input = |name: &str| {
+        recovery
+            .specs
+            .iter()
+            .any(|s| s.param_name == name && s.role != RefRole::Output)
+    };
+    kernel
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .filter(|n| !kernel.gathers.iter().any(|g| g.name == *n))
+        .filter(|n| is_input(n) || kernel.gathers.iter().any(|g| g.table == *n))
+        .map(String::from)
+        .collect()
+}
+
+/// `mode="clip"` keeps lanes whose index is masked off (and so possibly invalid) in bounds.
+fn gather_stmt(g: &Gather) -> String {
+    format!(
+        "{} = jnp.take(jnp.ravel({}), jnp.asarray({}).astype(jnp.int32), mode=\"clip\")",
+        g.name, g.table, g.index
+    )
 }
 
 fn is_sequence_or_length_param(name: &str) -> bool {
@@ -823,7 +867,7 @@ fn fmt_shape_tuple(shape: &[DimExpr]) -> String {
     }
 }
 
-fn trace_pointer_origins(kernel: &Kernel) -> HashMap<ValueId, String> {
+pub(crate) fn trace_pointer_origins(kernel: &Kernel) -> HashMap<ValueId, String> {
     let ptr_params: HashSet<&str> = kernel
         .params
         .iter()

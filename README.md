@@ -33,11 +33,11 @@ Runnable pl.pallas_call (.py) + interpret=True / Cloud TPU Mosaic Parity
 | Tier | Target Execution | Lowered Constructs |
 | :--- | :--- | :--- |
 | **Tier 1 — Native TPU Mosaic** | Static VMEM DMA (`BlockSpec`), MXU `jnp.dot`, VPU elementwise & reductions | Affine pointer math, mixed-rank inputs (2D + 1D), automatic `(8, 128)` row vectorization, SCEV matmul K-loops, `tl.make_block_ptr`/`tl.advance`, folded `tl.constexpr` branches, inlined `@triton.jit` helpers |
-| **Tier 2 — Emulated Dynamic Pallas** | `pltpu.MemorySpace.HBM` refs + `pl.ds` block copies into VMEM + structured JAX control flow | Fused loop-carried kernels (**FlashAttention**), indirect gathers (`x_ptr + loaded_idx`), runtime `if`/`else` (`lax.cond`), `while` (`lax.while_loop`) |
+| **Tier 2 — Emulated Dynamic Pallas** | `pltpu.MemorySpace.HBM` refs + `pl.ds` block copies into VMEM + structured JAX control flow | Fused loop-carried kernels (**FlashAttention**), indirect gathers (`x_ptr + loaded_idx`, looked up in JAX before the kernel), runtime `if`/`else` (`lax.cond`), `while` (`lax.while_loop`) |
 | **Tier 3 — XLA Fallback** | Serialized `arbitrary` grid updates | GPU-only atomics (`tl.atomic_add`, `atomic_max`, `atomic_min`, `atomic_xchg`) |
-| **Hard Rejection** | Compile-time error (`E003` / `E201` / `E101`) | Raw NVIDIA PTX (`tl.inline_asm_elementwise`), VMEM budget overflow, or non-affine accesses under `--strict-mosaic` |
+| **Hard Rejection** | Compile-time error (`E003` / `E201` / `E101`) | Raw NVIDIA PTX (`tl.inline_asm_elementwise`), VMEM budget overflow, scatters and other data-dependent addresses (plus all gathers under `--strict-mosaic`) |
 
-> **Known gaps.** Indirect gathers currently ignore the loaded index and return wrong values. Atomics run only with `interpret=True`: JAX rejects them for TPU, because they read HBM directly.
+> **Known gaps.** A gather lowers only when its index is computed from loaded values alone, so embedding-style lookups (`table + idx * DIM + offs`) are rejected. Out-of-range indices are clipped. Atomics run only with `interpret=True`: JAX rejects them for TPU, because they read HBM directly.
 
 ## Automatic Retiling Example
 
@@ -86,7 +86,7 @@ python flash_attn.py
 triton2pallas ir examples/11_liger_rmsnorm_constexpr.py --const OFFSET=1
 ```
 
-## Reference Kernel Suite (12 Kernels)
+## Reference Kernel Suite (13 Kernels)
 
 | Kernel | Key Pattern Tested | Tier & Grid | Verification (`interpret=True`) |
 | :--- | :--- | :--- | :--- |
@@ -102,6 +102,7 @@ triton2pallas ir examples/11_liger_rmsnorm_constexpr.py --const OFFSET=1
 | `10_block_ptr_matmul.py` | `tl.make_block_ptr` + `tl.advance` | Tier 1 • 3D `(p, p, arb)` | PASS |
 | `11_liger_rmsnorm_constexpr.py` | Mixed-rank `(1, BLOCK)` + `constexpr` + retiling | Tier 1 • 1D `parallel` | PASS (`7.153e-07`) |
 | `12_flash_attention.py` | Fused online softmax + `pl.ds` loop slicing | Tier 2 • 1D `parallel` | PASS (`1.907e-06`) |
+| `14_masked_gather.py` | `x_ptr + loaded_idx` with masks | Tier 2 • 1D `parallel` | PASS (`0.000e+00`) |
 
 ## TPU Status
 

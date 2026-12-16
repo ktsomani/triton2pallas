@@ -27,7 +27,10 @@ CASES = {
     "11_liger_rmsnorm_constexpr": [(20, 128), (128,)],  # not a multiple of 8 rows
     "12_flash_attention": [(256, 128)] * 3,
     "13_tensor_descriptor_matmul": MATMUL,
+    "14_masked_gather": [(300,), (1000,), (1000,)],
 }
+# Inputs that hold indices into another input: {position: table size}
+INDEX_INPUTS = {"14_masked_gather": {1: 300}}
 # Kernels the Python frontend cannot compile are compared with one that computes the same thing.
 TWINS = {"13_tensor_descriptor_matmul": "09_scev_pointer_matmul"}
 
@@ -40,19 +43,30 @@ def load(compiler, path):
     return next(f for name, f in module.items() if name.endswith("_kernel"))
 
 
+def make_inputs(stem, shapes):
+    indices = INDEX_INPUTS.get(stem, {})
+    keys = jax.random.split(jax.random.PRNGKey(7), len(shapes))
+    return [
+        jax.random.randint(k, s, 0, indices[i]) if i in indices else jax.random.normal(k, s)
+        for i, (k, s) in enumerate(zip(keys, shapes))
+    ]
+
+
 def main():
     compiler = str(Path(sys.argv[1]).resolve())
     files = {p.stem for p in (EXAMPLES / "ttir").glob("*.ttir")}
     assert files == set(CASES), f"no parity case for {files ^ set(CASES)}"
     for stem, shapes in CASES.items():
-        keys = jax.random.split(jax.random.PRNGKey(7), len(shapes))
-        inputs = [jax.random.normal(k, s) for k, s in zip(keys, shapes)]
+        inputs = make_inputs(stem, shapes)
         from_ttir = load(compiler, EXAMPLES / "ttir" / f"{stem}.ttir")
         from_py = load(compiler, EXAMPLES / f"{TWINS.get(stem, stem)}.py")
         a = np.asarray(from_ttir(*inputs, interpret=True))
         b = np.asarray(from_py(*inputs, interpret=True))
         assert a.shape == b.shape and np.abs(b).max() > 0
         np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5, err_msg=stem)
+        if stem == "14_masked_gather":
+            x, idx, scale = map(np.asarray, inputs)
+            np.testing.assert_allclose(a, x[idx] * scale, rtol=1e-6)
         print(f"[{stem}] parity OK | max diff {np.abs(a - b).max():.1e}")
 
 

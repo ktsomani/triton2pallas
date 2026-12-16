@@ -1,4 +1,4 @@
-use crate::codegen::pallas::{py_cast, py_float};
+use crate::codegen::pallas::{py_cast, py_float, signature_inputs};
 use crate::ir::{DimExpr, Inst, Kernel, Op, ParamKind, ValueId};
 use crate::passes::affine_recovery::{AffineRecoveryResult, BlockSpec, MemorySpace, RefRole};
 use std::collections::{HashMap, HashSet};
@@ -32,9 +32,21 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
     )
     .unwrap();
     writeln!(out, "if __name__ == \"__main__\":").unwrap();
+    if !kernel.gathers.is_empty() {
+        writeln!(out, "    import numpy as np").unwrap();
+    }
     writeln!(out, "    key = jax.random.PRNGKey(0)").unwrap();
 
+    let is_index = |name: &str| {
+        kernel
+            .gathers
+            .iter()
+            .any(|g| g.sources.iter().any(|s| s == name))
+    };
     for (idx, spec) in in_specs.iter().enumerate() {
+        if kernel.gathers.iter().any(|g| g.name == spec.param_name) {
+            continue; // looked up below, once its table exists
+        }
         let shape = if spec.block_shape.len() == 2 && recovery.retiled_rows.is_some() {
             "(60, 128)"
         } else if spec.block_shape.len() == 2 && matches!(spec.block_shape[0], DimExpr::Const(1)) {
@@ -48,19 +60,37 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
         } else {
             "(1024,)"
         };
-        writeln!(
-            out,
-            "    {} = jax.random.normal(jax.random.fold_in(key, {idx}), {shape}, dtype=jnp.float32)",
-            spec.param_name
-        )
-            .unwrap();
+        let sample = if is_index(&spec.param_name) {
+            format!("jax.random.randint(jax.random.fold_in(key, {idx}), {shape}, 0, 1024)")
+        } else {
+            format!("jax.random.normal(jax.random.fold_in(key, {idx}), {shape}, dtype=jnp.float32)")
+        };
+        writeln!(out, "    {} = {sample}", spec.param_name).unwrap();
+    }
+    let signature = signature_inputs(kernel, recovery);
+    for (idx, name) in signature.iter().enumerate() {
+        if in_specs.iter().any(|s| s.param_name == *name) {
+            continue;
+        }
+        // Tables only read through a gather. One whose result is itself an index holds integers.
+        let key = format!("jax.random.fold_in(key, {})", 100 + idx);
+        let holds_indices = kernel
+            .gathers
+            .iter()
+            .any(|g| g.table == *name && is_index(&g.name));
+        let sample = if holds_indices {
+            format!("jax.random.randint({key}, (1024,), 0, 1024)")
+        } else {
+            format!("jax.random.normal({key}, (1024,), dtype=jnp.float32)")
+        };
+        writeln!(out, "    {name} = {sample}").unwrap();
     }
 
     writeln!(
         out,
         "    pallas_out = {}({}, interpret=True)",
         kernel.name,
-        in_names.join(", ")
+        signature.join(", ")
     )
     .unwrap();
 
@@ -231,6 +261,31 @@ fn emit_ir_reference(
             }
             ParamKind::Pointer { .. } => {}
         }
+    }
+
+    // Plain NumPy-style indexing, so that the reference does not reuse the generated lookup.
+    for g in &kernel.gathers {
+        let uses_scalar = kernel.params.iter().any(|p| {
+            !matches!(p.kind, ParamKind::Pointer { .. })
+                && g.index
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|w| w == p.name)
+        });
+        if uses_scalar {
+            return false; // `_ref_` values may differ from the wrapper's runtime defaults
+        }
+        writeln!(
+            out,
+            "    _idx = np.clip(np.asarray({}).astype(int), 0, {}.size - 1)",
+            g.index, g.table
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    {} = jnp.asarray(np.asarray({}).reshape(-1)[_idx])",
+            g.name, g.table
+        )
+        .unwrap();
     }
 
     let blk = in_specs

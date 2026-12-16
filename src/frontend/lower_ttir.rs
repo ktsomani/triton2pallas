@@ -145,6 +145,7 @@ fn lower_func(func: &RawFunc, arg_names: &[String]) -> LResult<Kernel> {
     Ok(Kernel {
         name: py_ident(name),
         params,
+        gathers: Vec::new(),
         body: lw.insts,
         span: func.span,
     })
