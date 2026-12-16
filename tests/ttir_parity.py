@@ -24,7 +24,7 @@ CASES = {
     "07_gelu_tanh": [(1024,)],
     "08_layernorm_mixed_precision": [(1024,), (128,), (128,)],
     "09_scev_pointer_matmul": MATMUL,
-    "11_liger_rmsnorm_constexpr": [(16, 128), (128,)],
+    "11_liger_rmsnorm_constexpr": [(20, 128), (128,)],  # not a multiple of 8 rows
     "12_flash_attention": [(256, 128)] * 3,
     "13_tensor_descriptor_matmul": MATMUL,
 }
@@ -32,8 +32,8 @@ CASES = {
 TWINS = {"13_tensor_descriptor_matmul": "09_scev_pointer_matmul"}
 
 
-def load(compiler, path, flags):
-    cmd = [compiler, "compile", str(path), *flags]
+def load(compiler, path):
+    cmd = [compiler, "compile", str(path)]
     source = subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8").stdout
     module = {"__name__": path.stem}
     exec(compile(source, str(path), "exec"), module)
@@ -47,14 +47,13 @@ def main():
     for stem, shapes in CASES.items():
         keys = jax.random.split(jax.random.PRNGKey(7), len(shapes))
         inputs = [jax.random.normal(k, s) for k, s in zip(keys, shapes)]
-        for flags in ([], ["--retile"]) if stem.startswith("11") else ([],):
-            from_ttir = load(compiler, EXAMPLES / "ttir" / f"{stem}.ttir", flags)
-            from_py = load(compiler, EXAMPLES / f"{TWINS.get(stem, stem)}.py", flags)
-            a = np.asarray(from_ttir(*inputs, interpret=True))
-            b = np.asarray(from_py(*inputs, interpret=True))
-            assert a.shape == b.shape and np.abs(b).max() > 0
-            np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5, err_msg=stem)
-            print(f"[{stem}{' --retile' if flags else ''}] parity OK | max diff {np.abs(a - b).max():.1e}")
+        from_ttir = load(compiler, EXAMPLES / "ttir" / f"{stem}.ttir")
+        from_py = load(compiler, EXAMPLES / f"{TWINS.get(stem, stem)}.py")
+        a = np.asarray(from_ttir(*inputs, interpret=True))
+        b = np.asarray(from_py(*inputs, interpret=True))
+        assert a.shape == b.shape and np.abs(b).max() > 0
+        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5, err_msg=stem)
+        print(f"[{stem}] parity OK | max diff {np.abs(a - b).max():.1e}")
 
 
 if __name__ == "__main__":

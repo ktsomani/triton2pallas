@@ -1,3 +1,4 @@
+use crate::codegen::pallas::compute_live_compute_ids;
 use crate::diagnostics::{Diagnostic, Span};
 use crate::ir::{
     AffineAtom, AffineCoeff, AffineExpr, CarryBinding, DimExpr, Inst, Kernel, LoweringTier, Op,
@@ -36,6 +37,24 @@ pub struct BlockSpec {
     /// Tensor dimensions indexed by a loop induction variable (for Tier 2 `pl.ds(iv, block_dim)` slicing).
     pub dynamic_loop_axes: Vec<usize>,
     pub span: Span,
+}
+
+impl BlockSpec {
+    /// Pallas only allows loads from on-chip memory, so loop-sliced HBM inputs are copied into a
+    /// VMEM scratch buffer one block at a time.
+    pub fn needs_vmem_copy(&self) -> bool {
+        self.memory_space == MemorySpace::Hbm
+            && self.role == RefRole::Input
+            && !self.dynamic_loop_axes.is_empty()
+    }
+
+    /// One row per program: `(1, BLOCK_N)` indexed by `pid_0`.
+    fn is_unit_row(&self) -> bool {
+        self.memory_space == MemorySpace::Vmem
+            && self.block_shape.len() == 2
+            && matches!(self.block_shape[0], DimExpr::Const(1))
+            && self.index_map_exprs.first().is_some_and(|e| e == "pid_0")
+    }
 }
 
 /// Recorded reason a kernel lowered to Tier 2 or Tier 3 instead of Tier 1 Native Mosaic.
@@ -343,35 +362,111 @@ pub fn recover_block_specs_with_mode(
     })
 }
 
-/// TPU VPU auto-retiling pass (`--retile`): vectorizes 1-row-per-program `(1, BLOCK_N)`
-/// GPU kernels into TPU-native `(8, BLOCK_N)` tiles to eliminate 87.5% sublane padding waste.
-pub fn retile_for_tpu(recovery: &mut AffineRecoveryResult) {
-    if recovery.grid_rank != 1 || recovery.reduction_axis.is_some() {
-        return;
-    }
-
-    let has_unit_row_spec = recovery.specs.iter().any(|s| {
-        s.memory_space == MemorySpace::Vmem
-            && s.block_shape.len() == 2
-            && matches!(s.block_shape[0], DimExpr::Const(1))
-            && s.index_map_exprs.first().is_some_and(|e| e == "pid_0")
-    });
-
-    if !has_unit_row_spec {
-        return;
-    }
-
+/// TPU auto-retiling pass: vectorizes 1-row-per-program `(1, BLOCK_N)` GPU kernels into
+/// `(8, BLOCK_N)` tiles. Pallas rejects one-row tiles on TPU, so a kernel that has them but cannot
+/// be retiled without changing its meaning is an error.
+pub fn retile_for_tpu(
+    kernel: &Kernel,
+    recovery: &mut AffineRecoveryResult,
+) -> Result<(), Diagnostic> {
     const TPU_SUBLANES: usize = 8;
-    for spec in &mut recovery.specs {
-        if spec.memory_space == MemorySpace::Vmem
-            && spec.block_shape.len() == 2
-            && matches!(spec.block_shape[0], DimExpr::Const(1))
-            && spec.index_map_exprs.first().is_some_and(|e| e == "pid_0")
-        {
-            spec.block_shape[0] = DimExpr::Const(TPU_SUBLANES);
-        }
+    let Some(unit_row) = recovery.specs.iter().find(|s| s.is_unit_row()) else {
+        return Ok(());
+    };
+
+    let blocker = if recovery.grid_rank != 1 || recovery.reduction_axis.is_some() {
+        Some((
+            "the kernel uses more than one grid axis".to_string(),
+            unit_row.span,
+        ))
+    } else if let Some(s) = recovery
+        .specs
+        .iter()
+        .find(|s| !s.is_unit_row() && !s.grid_axes.is_empty())
+    {
+        Some((
+            format!(
+                "`{}` is also indexed by program_id but is not a row tile",
+                s.param_name
+            ),
+            s.span,
+        ))
+    } else {
+        retile_blocker(kernel)
+    };
+    if let Some((why, span)) = blocker {
+        return Err(Diagnostic::UnsupportedConstruct {
+            construct: format!("one-row tile on `{}`", unit_row.param_name),
+            reason: format!(
+                "Pallas rejects (1, N) tiles on TPU, and this kernel cannot be widened to {TPU_SUBLANES} rows because {why}"
+            ),
+            span,
+        });
+    }
+
+    for spec in recovery.specs.iter_mut().filter(|s| s.is_unit_row()) {
+        spec.block_shape[0] = DimExpr::Const(TPU_SUBLANES);
     }
     recovery.retiled_rows = Some(TPU_SUBLANES);
+    Ok(())
+}
+
+/// First computation that would mean something different on an `(8, N)` tile than on one row.
+fn retile_blocker(kernel: &Kernel) -> Option<(String, Span)> {
+    let live = compute_live_compute_ids(kernel);
+    kernel
+        .body
+        .iter()
+        .filter(|i| live.contains(&i.id))
+        .find_map(|inst| {
+            let why = match &inst.op {
+                // Elementwise ops broadcast over the added row dimension.
+                Op::Param(_)
+                | Op::ConstInt(_)
+                | Op::ConstFloat(_)
+                | Op::ConstBool(_)
+                | Op::Arange { .. }
+                | Op::Load { .. }
+                | Op::Store { .. }
+                | Op::Add(..)
+                | Op::Sub(..)
+                | Op::Mul(..)
+                | Op::Div(..)
+                | Op::FloorDiv(..)
+                | Op::Mod(..)
+                | Op::BitAnd(..)
+                | Op::BitOr(..)
+                | Op::Maximum(..)
+                | Op::Minimum(..)
+                | Op::Neg(_)
+                | Op::Not(_)
+                | Op::Cmp { .. }
+                | Op::Abs(_)
+                | Op::Exp(_)
+                | Op::Exp2(_)
+                | Op::Log(_)
+                | Op::Log2(_)
+                | Op::Rsqrt(_)
+                | Op::Sqrt(_)
+                | Op::Sigmoid(_)
+                | Op::Tanh(_)
+                | Op::Cos(_)
+                | Op::Sin(_)
+                | Op::Floor(_)
+                | Op::Ceil(_)
+                | Op::Cast { .. }
+                | Op::Where { .. } => return None,
+                // Codegen moves an axis-0 reduction over the row to `axis=-1, keepdims=True`.
+                Op::Sum { axis: Some(0), .. }
+                | Op::Max { axis: Some(0), .. }
+                | Op::Min { axis: Some(0), .. } => return None,
+                Op::ProgramId { .. } => {
+                    "it computes with program_id, which would no longer be the row number"
+                }
+                _ => "this operation assumes a single row",
+            };
+            Some((why.to_string(), inst.span))
+        })
 }
 
 impl<'a> RecoveryCtx<'a> {

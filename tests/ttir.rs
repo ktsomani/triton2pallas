@@ -3,7 +3,9 @@ use triton2pallas::codegen::pallas::emit_pallas_module;
 use triton2pallas::diagnostics::Diagnostic;
 use triton2pallas::frontend::{is_ttir, parse_triton_module, parse_ttir_module};
 use triton2pallas::ir::{DimExpr, Kernel, Op, ParamKind};
-use triton2pallas::passes::affine_recovery::{recover_block_specs, AffineRecoveryResult};
+use triton2pallas::passes::affine_recovery::{
+    recover_block_specs, retile_for_tpu, AffineRecoveryResult,
+};
 use triton2pallas::passes::tpu_audit::audit_tpu_constraints;
 use triton2pallas::TpuTarget;
 
@@ -270,5 +272,33 @@ fn malformed_input_is_an_error_and_never_a_panic() {
     for (i, _) in src.match_indices(['%', '<', ':', '(', '}']).step_by(5) {
         let cut = format!("{}{}", &src[..i], &src[i + 1..]);
         let _ = parse_ttir_module(&cut, &[]);
+    }
+}
+
+/// Pallas rejects one-row tiles on TPU, so widening them is automatic and must preserve meaning.
+#[test]
+fn refuses_to_retile_kernels_whose_meaning_would_change() {
+    let retile = |body: &str| {
+        let src = format!(
+            "@triton.jit\ndef k(x_ptr, s, y_ptr, t, B: tl.constexpr = 128):\n    row = tl.program_id(0)\n    cols = tl.arange(0, B)\n    x = tl.load(x_ptr + row * s + cols)\n{body}"
+        );
+        let k = &parse_triton_module(&src, "k.py").unwrap().kernels[0];
+        let mut rec = recover_block_specs(k).unwrap();
+        retile_for_tpu(k, &mut rec)
+            .map(|()| rec.retiled_rows)
+            .map_err(|e| e.to_string())
+    };
+    let row_store = |v: &str| format!("    tl.store(y_ptr + row * t + cols, {v})\n");
+    assert_eq!(retile(&row_store("x - tl.max(x, axis=0)")), Ok(Some(8)));
+    for (body, why) in [
+        (row_store("x * row"), "program_id"),
+        (row_store("tl.cumsum(x, axis=0)"), "single row"),
+        (
+            "    tl.store(y_ptr + row, tl.sum(x, axis=0))\n".to_string(),
+            "cannot be widened",
+        ),
+    ] {
+        let err = retile(&body).unwrap_err();
+        assert!(err.contains(why), "{body}: {err}");
     }
 }
