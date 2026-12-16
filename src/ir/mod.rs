@@ -428,10 +428,25 @@ pub struct KernelParam {
     pub span: Span,
 }
 
+/// An indirect gather computed by JAX before the kernel runs: `name = table[index]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gather {
+    /// Synthetic kernel input holding the gathered values.
+    pub name: String,
+    pub table: String,
+    /// JAX expression over whole index arrays.
+    pub index: String,
+    /// Inputs read as indices.
+    pub sources: Vec<String>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Kernel {
     pub name: String,
     pub params: Vec<KernelParam>,
+    /// Filled in by `passes::gather_hoist`; frontends leave it empty.
+    pub gathers: Vec<Gather>,
     pub body: Vec<Inst>,
     pub span: Span,
 }

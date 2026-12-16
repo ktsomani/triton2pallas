@@ -265,7 +265,6 @@ fn scale_coeff_sym(coeff: &AffineCoeff, sym: &str) -> AffineCoeff {
 
 struct RecoveryCtx<'a> {
     ptr_params: HashSet<&'a str>,
-    strict_mosaic: bool,
     env: HashMap<ValueId, SymVal>,
     region_results: HashMap<ValueId, Vec<SymVal>>,
     specs: BTreeMap<String, BlockSpec>,
@@ -275,17 +274,9 @@ struct RecoveryCtx<'a> {
     tier_reasons: Vec<TierReason>,
 }
 
-/// Run affine + SCEV pointer recovery with 3-tier fallback enabled (default v0.3+ mode).
+/// Run affine + SCEV pointer recovery. Data-dependent addresses are an error; run
+/// `gather_hoist::hoist_gathers` first to move supported indirect gathers out of the kernel.
 pub fn recover_block_specs(kernel: &Kernel) -> Result<AffineRecoveryResult, Diagnostic> {
-    recover_block_specs_with_mode(kernel, false)
-}
-
-/// Run affine + SCEV pointer recovery. When `strict_mosaic` is `true`, non-affine gathers
-/// return `Err(Diagnostic::NonAffineAccess)` instead of downgrading to Tier 2 HBM refs.
-pub fn recover_block_specs_with_mode(
-    kernel: &Kernel,
-    strict_mosaic: bool,
-) -> Result<AffineRecoveryResult, Diagnostic> {
     let ptr_params: HashSet<&str> = kernel
         .params
         .iter()
@@ -295,14 +286,22 @@ pub fn recover_block_specs_with_mode(
 
     let mut ctx = RecoveryCtx {
         ptr_params,
-        strict_mosaic,
         env: HashMap::new(),
         region_results: HashMap::new(),
         specs: BTreeMap::new(),
         max_grid_axis: None,
         lift_k_loop: false,
         has_loop_carried_compute: false,
-        tier_reasons: Vec::new(),
+        tier_reasons: kernel
+            .gathers
+            .iter()
+            .map(|g| TierReason {
+                tier: LoweringTier::Tier2DynamicPallas,
+                construct: format!("indirect gather on `{}`", g.table),
+                reason: "The lookup runs in JAX before the kernel, and the kernel reads its result as a tiled input".into(),
+                span: g.span,
+            })
+            .collect(),
     };
 
     ctx.analyze_insts(&kernel.body)?;
@@ -810,36 +809,13 @@ impl<'a> RecoveryCtx<'a> {
                 Ok(())
             }
             Some(SymVal::NonAffine { base_hint, reason }) => {
-                if self.strict_mosaic {
-                    return Err(Diagnostic::NonAffineAccess {
-                        ptr_expr: format!("{ptr_id}"),
-                        reason: format!(
-                            "{reason}; TPU Mosaic DMA requires statically affine BlockSpec(block_shape, index_map)"
-                        ),
-                        span,
-                    });
-                }
-                let base_name = base_hint.unwrap_or_else(|| "dynamic_ptr".to_string());
-                self.tier_reasons.push(TierReason {
-                    tier: LoweringTier::Tier2DynamicPallas,
-                    construct: format!("indirect access on `{base_name}`"),
+                Err(Diagnostic::NonAffineAccess {
+                    ptr_expr: base_hint.unwrap_or_else(|| ptr_id.to_string()),
                     reason: format!(
-                        "{reason}; downgrading `{base_name}` to Tier 2 HBM ref (`pltpu.MemorySpace.HBM`)"
+                        "{reason}; TPU Mosaic DMA requires statically affine BlockSpec(block_shape, index_map). Only `table_ptr + f(loaded indices)` can be gathered ahead of the kernel"
                     ),
                     span,
-                });
-                let spec = BlockSpec {
-                    param_name: base_name,
-                    role,
-                    memory_space: MemorySpace::Hbm,
-                    block_shape: vec![DimExpr::Const(128)],
-                    index_map_exprs: vec!["0".to_string()],
-                    grid_axes: Vec::new(),
-                    dynamic_loop_axes: Vec::new(),
-                    span,
-                };
-                self.insert_or_merge_spec(spec);
-                Ok(())
+                })
             }
             None => Err(Diagnostic::NonAffineAccess {
                 ptr_expr: format!("{ptr_id}"),

@@ -30,7 +30,7 @@ def dump(path):
             signature[name] = "constexpr"
             constants[name] = param.default
         elif name.endswith("_ptr"):
-            signature[name] = "*fp32"
+            signature[name] = "*i32" if name == "idx_ptr" else "*fp32"
         else:
             signature[name] = "fp32" if name == "eps" else "i32"
 

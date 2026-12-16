@@ -4,8 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use triton2pallas::codegen::pallas::emit_pallas_module;
 use triton2pallas::frontend::{is_ttir, parse_triton_module_with_consts, parse_ttir_module};
-use triton2pallas::ir::Module;
-use triton2pallas::passes::affine_recovery::{recover_block_specs_with_mode, retile_for_tpu};
+use triton2pallas::ir::{Kernel, Module};
+use triton2pallas::passes::affine_recovery::{recover_block_specs, retile_for_tpu};
+use triton2pallas::passes::gather_hoist::hoist_gathers;
 use triton2pallas::passes::tpu_audit::audit_tpu_constraints;
 use triton2pallas::verify::emit_verify_harness;
 use triton2pallas::TpuTarget;
@@ -30,7 +31,7 @@ enum Commands {
         /// Target Cloud TPU generation for VMEM & alignment checks.
         #[arg(long, value_enum, default_value_t = TpuTarget::V6e)]
         target: TpuTarget,
-        /// Reject non-affine accesses instead of downgrading to Tier 2 HBM refs.
+        /// Reject indirect gathers instead of running the lookup in JAX before the kernel.
         #[arg(long)]
         strict_mosaic: bool,
         /// No longer needed: one-row (1, BLOCK) kernels are always widened to (8, BLOCK) tiles.
@@ -110,8 +111,8 @@ fn main() {
             let module = load_module(&source, &filename, &const_i64, &arg_names);
 
             let mut full_py = String::new();
-            for kernel in &module.kernels {
-                let mut recovery = match recover_block_specs_with_mode(kernel, strict_mosaic) {
+            for kernel in &hoist_unless_strict(module, strict_mosaic) {
+                let mut recovery = match recover_block_specs(kernel) {
                     Ok(r) => r,
                     Err(d) => {
                         d.eprint(&filename, &source);
@@ -184,8 +185,8 @@ fn main() {
 
             let module = load_module(&source, &filename, &const_i64, &arg_names);
 
-            for kernel in &module.kernels {
-                let mut recovery = match recover_block_specs_with_mode(kernel, strict_mosaic) {
+            for kernel in &hoist_unless_strict(module, strict_mosaic) {
+                let mut recovery = match recover_block_specs(kernel) {
                     Ok(r) => r,
                     Err(d) => {
                         d.eprint(&filename, &source);
@@ -246,6 +247,14 @@ fn main() {
             print!("{module}");
         }
     }
+}
+
+/// Move indirect gathers ahead of the kernel, unless `--strict-mosaic` asks to reject them.
+fn hoist_unless_strict(module: Module, strict_mosaic: bool) -> Vec<Kernel> {
+    if strict_mosaic {
+        return module.kernels;
+    }
+    module.kernels.iter().map(hoist_gathers).collect()
 }
 
 /// Parse Python or TTIR (detected from the content), exiting with a diagnostic on failure.

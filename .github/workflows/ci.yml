@@ -39,7 +39,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install jax==0.10.2  # tests/tpu_lowering.py patches private JAX hooks
 
-      - name: Audit, compile, and numerically verify all 12 Triton kernels
+      - name: Audit, compile, and numerically verify all Triton kernels
         run: |
           set -euo pipefail
           for f in examples/*.py; do
