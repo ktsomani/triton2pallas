@@ -2,6 +2,7 @@ use crate::ir::{
     AtomicKind, CarryBinding, DType, DimExpr, Gather, Inst, IrType, Kernel, Op, ParamKind, ValueId,
 };
 use crate::passes::affine_recovery::{AffineRecoveryResult, BlockSpec, MemorySpace, RefRole};
+use crate::passes::tiling::{Tiling, MATMUL_BLOCKS, ROWS};
 use crate::passes::tpu_audit::TpuAuditReport;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -27,31 +28,22 @@ pub fn emit_pallas_module(
     writeln!(out, "from jax.experimental.pallas import tpu as pltpu").unwrap();
     writeln!(out).unwrap();
 
-    let in_specs: Vec<&BlockSpec> = recovery
-        .specs
+    let specs = recovery.tiled_specs();
+    let in_specs: Vec<&BlockSpec> = specs
         .iter()
         .filter(|s| matches!(s.role, RefRole::Input | RefRole::InOut))
         .collect();
-    let out_specs: Vec<&BlockSpec> = recovery
-        .specs
+    let out_specs: Vec<&BlockSpec> = specs
         .iter()
         .filter(|s| matches!(s.role, RefRole::Output | RefRole::InOut))
         .collect();
 
-    let copied_specs: Vec<&BlockSpec> = recovery
-        .specs
-        .iter()
-        .filter(|s| s.needs_vmem_copy())
-        .collect();
+    let copied_specs: Vec<&BlockSpec> = specs.iter().filter(|s| s.needs_vmem_copy()).collect();
 
-    let spec_map: HashMap<&str, &BlockSpec> = recovery
-        .specs
-        .iter()
-        .map(|s| (s.param_name.as_str(), s))
-        .collect();
+    let spec_map: HashMap<&str, &BlockSpec> =
+        specs.iter().map(|s| (s.param_name.as_str(), s)).collect();
 
-    let inout_names: HashSet<&str> = recovery
-        .specs
+    let inout_names: HashSet<&str> = specs
         .iter()
         .filter(|s| matches!(s.role, RefRole::InOut))
         .map(|s| s.param_name.as_str())
@@ -107,6 +99,27 @@ pub fn emit_pallas_module(
 
     for g in &kernel.gathers {
         writeln!(out, "    {}", gather_stmt(g)).unwrap();
+    }
+
+    if let Some(Tiling::Matmul { blocks, max_side }) = &recovery.tiling {
+        writeln!(
+            out,
+            "    def _widen(size, block):
+        if size % block:
+            raise ValueError(f\"matrix dimension {{size}} is not a multiple of the block size {{block}}\")
+        largest = min(size, max(block, {max_side} // block * block))
+        return next(b for b in range(largest, 0, -block) if size % b == 0)"
+        )
+        .unwrap();
+        let (a, b) = (&input_names[0], &input_names[1]);
+        let sizes = [
+            format!("{a}.shape[0]"),
+            format!("{a}.shape[1]"),
+            format!("{b}.shape[1]"),
+        ];
+        for ((name, size), block) in MATMUL_BLOCKS.iter().zip(sizes).zip(blocks) {
+            writeln!(out, "    {name} = _widen({size}, {})", fmt_dim(block)).unwrap();
+        }
     }
 
     // Kernel Ref arguments: InOut params get separate `_init_ref` (in) and `_ref` (out).
@@ -189,7 +202,7 @@ pub fn emit_pallas_module(
             live_ids: &live_ids,
             carry_index_maps: &carry_index_maps,
             inout_names: &inout_names,
-            retiled_rows: recovery.retiled_rows,
+            row_tiles: recovery.has_row_tiles(),
             current_loop_iv: None,
         };
         emit_body(&mut out, &kernel.body, &ctx, 8);
@@ -232,25 +245,55 @@ pub fn emit_pallas_module(
         padded_inputs = input_names.iter().map(|n| format!("_{n}_pad")).collect();
     }
 
-    // Retiled kernels consume 8 rows per program: pad the row count instead of dropping a remainder.
-    let is_row_tile = |s: &BlockSpec| {
-        recovery.retiled_rows.is_some()
-            && s.memory_space == MemorySpace::Vmem
-            && s.block_shape.len() == 2
-    };
-    let row_input = in_specs.iter().position(|s| is_row_tile(s));
-    if let (Some(rows), Some(pos)) = (recovery.retiled_rows, row_input) {
-        writeln!(out, "    _orig_rows = {}.shape[0]", input_names[pos]).unwrap();
-        writeln!(out, "    _pad = -_orig_rows % {rows}").unwrap();
+    // Stack original tiles as rows, padding so that every program gets the same number.
+    let row_input = in_specs
+        .iter()
+        .position(|s| recovery.has_row_tiles() && !s.grid_axes.is_empty());
+    if let (
+        Some(Tiling::Rows {
+            flat,
+            block,
+            max_elems,
+        }),
+        Some(pos),
+    ) = (&recovery.tiling, row_input)
+    {
+        let blk = fmt_dim(block);
+        let tiles = if *flat {
+            format!("-(-_size // {blk})")
+        } else {
+            "_size".to_string()
+        };
+        writeln!(out, "    _size = {}.shape[0]", input_names[pos]).unwrap();
+        writeln!(out, "    _tiles = {tiles}").unwrap();
+        writeln!(
+            out,
+            "    _programs = max(1, -(-_tiles * {blk} // {max_elems}))"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    {ROWS} = max(8, -(-_tiles // (_programs * 8)) * 8)"
+        )
+        .unwrap();
         for (i, name) in input_names.iter().enumerate() {
-            if is_row_tile(in_specs[i]) {
+            if in_specs[i].grid_axes.is_empty() {
+                continue;
+            }
+            if *flat {
                 writeln!(
                     out,
-                    "    _{name}_pad = jnp.pad({name}, ((0, _pad), (0, 0))) if _pad > 0 else {name}"
+                    "    _{name}_pad = jnp.pad({name}, (0, {ROWS} * _programs * {blk} - _size)).reshape(-1, {blk})"
                 )
                 .unwrap();
-                padded_inputs[i] = format!("_{name}_pad");
+            } else {
+                writeln!(
+                    out,
+                    "    _{name}_pad = jnp.pad({name}, ((0, {ROWS} * _programs - _size), (0, 0)))"
+                )
+                .unwrap();
             }
+            padded_inputs[i] = format!("_{name}_pad");
         }
     }
 
@@ -265,8 +308,8 @@ pub fn emit_pallas_module(
 
     let grid_expr = match recovery.grid_rank {
         1 => {
-            if let Some(r) = recovery.retiled_rows {
-                format!("({first_call_in}.shape[0] // {r},)")
+            if row_input.is_some() {
+                "(_programs,)".to_string()
             } else if is_rowwise_2d {
                 format!("({first_call_in}.shape[0],)")
             } else {
@@ -399,20 +442,18 @@ pub fn emit_pallas_module(
     writeln!(out, "        interpret=interpret,").unwrap();
     writeln!(out, "    )({})", padded_inputs.join(", ")).unwrap();
 
+    let flat_rows = matches!(recovery.tiling, Some(Tiling::Rows { flat: true, .. }));
     if is_flat_1d || row_input.is_some() {
-        let orig = if is_flat_1d {
-            "_orig_len"
-        } else {
-            "_orig_rows"
+        let (crop, always) = match (is_flat_1d, flat_rows) {
+            (true, _) => ("[:_orig_len]", false),
+            (_, true) => (".reshape(-1)[:_size]", true),
+            _ => ("[:_size]", true),
         };
+        let guard = if always { "" } else { " if _pad > 0 else _res" };
         if out_specs.len() == 1 {
-            writeln!(out, "    return _res[:{orig}] if _pad > 0 else _res").unwrap();
+            writeln!(out, "    return _res{crop}{guard}").unwrap();
         } else {
-            writeln!(
-                out,
-                "    return [r[:{orig}] for r in _res] if _pad > 0 else _res"
-            )
-            .unwrap();
+            writeln!(out, "    return [r{crop} for r in _res]{guard}").unwrap();
         }
     } else {
         writeln!(out, "    return _res").unwrap();
@@ -470,7 +511,8 @@ struct EmitCtx<'a> {
     live_ids: &'a HashSet<ValueId>,
     carry_index_maps: &'a HashMap<ValueId, HashMap<usize, usize>>,
     inout_names: &'a HashSet<&'a str>,
-    retiled_rows: Option<usize>,
+    /// Each tile row is one original program (see `passes::tiling`).
+    row_tiles: bool,
     current_loop_iv: Option<ValueId>,
 }
 
@@ -1004,25 +1046,19 @@ fn emit_body(out: &mut String, insts: &[Inst], ctx: &EmitCtx<'_>, indent: usize)
                     .map(String::as_str)
                     .unwrap_or("out_ptr");
                 let ref_expr = format_ref_access(base, ctx);
-                if let Some(m) = mask {
-                    if ctx.inout_names.contains(base) {
-                        writeln!(
-                            out,
-                            "{pad}{ref_expr} = jnp.where(v{}, v{}, {ref_expr})",
-                            m.0, value.0
-                        )
-                        .unwrap();
-                    } else {
-                        writeln!(
-                            out,
-                            "{pad}{ref_expr} = jnp.where(v{}, v{}, jnp.zeros_like(v{}))",
-                            m.0, value.0, value.0
-                        )
-                        .unwrap();
+                let v = value.0;
+                let mut rhs = match mask {
+                    Some(m) if ctx.inout_names.contains(base) => {
+                        format!("jnp.where(v{}, v{v}, {ref_expr})", m.0)
                     }
-                } else {
-                    writeln!(out, "{pad}{ref_expr} = v{}", value.0).unwrap();
+                    Some(m) => format!("jnp.where(v{}, v{v}, jnp.zeros_like(v{v}))", m.0),
+                    None => format!("v{v}"),
+                };
+                if ctx.row_tiles {
+                    // A value that does not depend on the row still fills every row.
+                    rhs = format!("jnp.broadcast_to({rhs}, {base}_ref.shape)");
                 }
+                writeln!(out, "{pad}{ref_expr} = {rhs}").unwrap();
                 emitted_any = true;
             }
             Op::Atomic {
@@ -1060,7 +1096,16 @@ fn emit_body(out: &mut String, insts: &[Inst], ctx: &EmitCtx<'_>, indent: usize)
                 emitted_any = true;
             }
             Op::ProgramId { axis } => {
-                writeln!(out, "{pad}v{} = pl.program_id({axis})", inst.id.0).unwrap();
+                if ctx.row_tiles {
+                    writeln!(
+                        out,
+                        "{pad}v{} = pl.program_id({axis}) * {ROWS} + jax.lax.broadcasted_iota(jnp.int32, ({ROWS}, 1), 0)",
+                        inst.id.0
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(out, "{pad}v{} = pl.program_id({axis})", inst.id.0).unwrap();
+                }
                 emitted_any = true;
             }
             Op::Arange { start, end } => {
@@ -1262,7 +1307,7 @@ fn emit_body(out: &mut String, insts: &[Inst], ctx: &EmitCtx<'_>, indent: usize)
                 axis,
                 keep_dims,
             } => {
-                let (ax, kd) = if ctx.retiled_rows.is_some() && *axis == Some(0) {
+                let (ax, kd) = if ctx.row_tiles && *axis == Some(0) {
                     ("-1".to_string(), "True")
                 } else {
                     (
@@ -1283,7 +1328,7 @@ fn emit_body(out: &mut String, insts: &[Inst], ctx: &EmitCtx<'_>, indent: usize)
                 axis,
                 keep_dims,
             } => {
-                let (ax, kd) = if ctx.retiled_rows.is_some() && *axis == Some(0) {
+                let (ax, kd) = if ctx.row_tiles && *axis == Some(0) {
                     ("-1".to_string(), "True")
                 } else {
                     (
@@ -1304,7 +1349,7 @@ fn emit_body(out: &mut String, insts: &[Inst], ctx: &EmitCtx<'_>, indent: usize)
                 axis,
                 keep_dims,
             } => {
-                let (ax, kd) = if ctx.retiled_rows.is_some() && *axis == Some(0) {
+                let (ax, kd) = if ctx.row_tiles && *axis == Some(0) {
                     ("-1".to_string(), "True")
                 } else {
                     (
@@ -1339,6 +1384,11 @@ fn emit_body(out: &mut String, insts: &[Inst], ctx: &EmitCtx<'_>, indent: usize)
                 emitted_any = true;
             }
             Op::CumSum { value, axis } => {
+                let axis = if ctx.row_tiles {
+                    "-1".to_string()
+                } else {
+                    axis.to_string()
+                };
                 writeln!(
                     out,
                     "{pad}v{} = jnp.cumsum(v{}, axis={axis})",
@@ -1670,7 +1720,8 @@ mod tests {
     use super::*;
     use crate::frontend::parse_triton_module;
     use crate::ir::LoweringTier;
-    use crate::passes::affine_recovery::{recover_block_specs, retile_for_tpu};
+    use crate::passes::affine_recovery::recover_block_specs;
+    use crate::passes::tiling::tile_for_tpu;
     use crate::passes::tpu_audit::{audit_tpu_constraints, DimSemantics};
     use crate::TpuTarget;
 
@@ -1711,7 +1762,7 @@ def liger_rms(x_ptr, x_stride, y_ptr, y_stride, w_ptr, eps, BLOCK_SIZE: tl.const
 "#;
         let module = parse_triton_module(src, "liger_rms.py").unwrap();
         let mut rec = recover_block_specs(&module.kernels[0]).unwrap();
-        retile_for_tpu(&module.kernels[0], &mut rec).unwrap();
+        tile_for_tpu(&module.kernels[0], &mut rec).unwrap();
         let audit =
             audit_tpu_constraints(&module.kernels[0], &rec, TpuTarget::V6e, &HashMap::new())
                 .unwrap();
@@ -1720,8 +1771,8 @@ def liger_rms(x_ptr, x_stride, y_ptr, y_stride, w_ptr, eps, BLOCK_SIZE: tl.const
             "expected 0 W202 warnings after retile"
         );
         let py = emit_pallas_module(&module.kernels[0], &rec, &audit);
-        assert!(py.contains("pl.BlockSpec((8, BLOCK_SIZE), lambda pid_0: (pid_0, 0))"));
-        assert!(py.contains("grid=(_x_ptr_pad.shape[0] // 8,)"));
+        assert!(py.contains("pl.BlockSpec((_rows, BLOCK_SIZE), lambda pid_0: (pid_0, 0))"));
+        assert!(py.contains("grid=(_programs,)"));
         assert!(py.contains("axis=-1, keepdims=True"));
     }
 

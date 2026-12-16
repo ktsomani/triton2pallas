@@ -47,7 +47,7 @@ pub fn emit_verify_harness(kernel: &Kernel, recovery: &AffineRecoveryResult) -> 
         if kernel.gathers.iter().any(|g| g.name == spec.param_name) {
             continue; // looked up below, once its table exists
         }
-        let shape = if spec.block_shape.len() == 2 && recovery.retiled_rows.is_some() {
+        let shape = if spec.block_shape.len() == 2 && recovery.has_row_tiles() {
             "(60, 128)"
         } else if spec.block_shape.len() == 2 && matches!(spec.block_shape[0], DimExpr::Const(1)) {
             "(8, 128)"

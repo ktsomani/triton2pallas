@@ -3,10 +3,9 @@ use triton2pallas::codegen::pallas::emit_pallas_module;
 use triton2pallas::diagnostics::Diagnostic;
 use triton2pallas::frontend::{is_ttir, parse_triton_module, parse_ttir_module};
 use triton2pallas::ir::{DimExpr, Kernel, Op, ParamKind};
-use triton2pallas::passes::affine_recovery::{
-    recover_block_specs, retile_for_tpu, AffineRecoveryResult,
-};
+use triton2pallas::passes::affine_recovery::{recover_block_specs, AffineRecoveryResult};
 use triton2pallas::passes::gather_hoist::hoist_gathers;
+use triton2pallas::passes::tiling::{tile_for_tpu, Tiling};
 use triton2pallas::passes::tpu_audit::audit_tpu_constraints;
 use triton2pallas::TpuTarget;
 
@@ -277,31 +276,76 @@ fn malformed_input_is_an_error_and_never_a_panic() {
     }
 }
 
+fn tiling_of(src: &str) -> Result<Option<Tiling>, String> {
+    let k = &parse_triton_module(src, "k.py").unwrap().kernels[0];
+    let mut rec = recover_block_specs(k).map_err(|e| e.to_string())?;
+    tile_for_tpu(k, &mut rec).map_err(|e| e.to_string())?;
+    Ok(rec.tiling)
+}
+
 /// Pallas rejects one-row tiles on TPU, so widening them is automatic and must preserve meaning.
 #[test]
-fn refuses_to_retile_kernels_whose_meaning_would_change() {
-    let retile = |body: &str| {
-        let src = format!(
+fn widens_row_kernels_only_when_their_meaning_is_preserved() {
+    let tile = |body: &str| {
+        tiling_of(&format!(
             "@triton.jit\ndef k(x_ptr, s, y_ptr, t, B: tl.constexpr = 128):\n    row = tl.program_id(0)\n    cols = tl.arange(0, B)\n    x = tl.load(x_ptr + row * s + cols)\n{body}"
-        );
-        let k = &parse_triton_module(&src, "k.py").unwrap().kernels[0];
-        let mut rec = recover_block_specs(k).unwrap();
-        retile_for_tpu(k, &mut rec)
-            .map(|()| rec.retiled_rows)
-            .map_err(|e| e.to_string())
+        ))
     };
     let row_store = |v: &str| format!("    tl.store(y_ptr + row * t + cols, {v})\n");
-    assert_eq!(retile(&row_store("x - tl.max(x, axis=0)")), Ok(Some(8)));
+    for ok in ["x - tl.max(x, axis=0)", "x * row", "tl.cumsum(x, axis=0)"] {
+        let got = tile(&row_store(ok)).unwrap();
+        assert!(
+            matches!(got, Some(Tiling::Rows { flat: false, .. })),
+            "{ok}"
+        );
+    }
     for (body, why) in [
-        (row_store("x * row"), "program_id"),
-        (row_store("tl.cumsum(x, axis=0)"), "single row"),
+        (row_store("x + tl.argmax(x, axis=0)"), "single row"),
         (
             "    tl.store(y_ptr + row, tl.sum(x, axis=0))\n".to_string(),
-            "cannot be widened",
+            "not a row tile",
         ),
     ] {
-        let err = retile(&body).unwrap_err();
+        let err = tile(&body).unwrap_err();
         assert!(err.contains(why), "{body}: {err}");
+    }
+}
+
+#[test]
+fn widens_flat_kernels_when_safe_and_otherwise_keeps_their_tiles() {
+    let tile = |value: &str| {
+        tiling_of(&format!(
+            "@triton.jit\ndef k(x_ptr, y_ptr, B: tl.constexpr = 128):\n    offs = tl.program_id(0) * B + tl.arange(0, B)\n    x = tl.load(x_ptr + offs)\n    tl.store(y_ptr + offs, {value})\n"
+        ))
+        .unwrap()
+    };
+    assert!(matches!(
+        tile("x / tl.sum(x, axis=0)"),
+        Some(Tiling::Rows { flat: true, .. })
+    ));
+    assert_eq!(tile("x + tl.argmax(x, axis=0)"), None);
+}
+
+/// Lifted matmul loops are emitted as `c += a @ b`. Anything else used to be dropped silently.
+#[test]
+fn rejects_matmul_loops_that_do_other_work() {
+    let src = include_str!("../examples/05_blocked_matmul.py");
+    assert!(matches!(
+        tiling_of(src).unwrap(),
+        Some(Tiling::Matmul { .. })
+    ));
+    for (from, to) in [
+        ("offs_n[None, :], acc)", "offs_n[None, :], tl.maximum(acc, 0.0))"),
+        ("acc += tl.dot(a, b)", "acc += tl.dot(a * 2.0, b)"),
+        ("acc += tl.dot(a, b)", "acc += tl.dot(b, a)"),
+        ("acc += tl.dot(a, b)", "acc -= tl.dot(a, b)"),
+        ("acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)", "acc = tl.full((BLOCK_M, BLOCK_N), 1.0, dtype=tl.float32)"),
+        ("tl.load(a_ptr + offs_m[:, None] * K + (k + offs_k[None, :]))", "tl.load(a_ptr + offs_m[:, None] * K + (k + offs_k[None, :]), mask=offs_m[:, None] > offs_k[None, :], other=0.0)"),
+    ] {
+        let changed = src.replace(from, to);
+        assert_ne!(src, changed);
+        let err = tiling_of(&changed).unwrap_err();
+        assert!(err.contains("matmul loop"), "{to}: {err}");
     }
 }
 

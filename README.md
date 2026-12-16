@@ -2,7 +2,7 @@
 
 A deterministic Rust compiler and static TPU hardware verifier that lowers `@triton.jit` kernels into runnable **JAX/Pallas TPU Mosaic** modules.
 
-`triton2pallas` parses Python Triton kernels into a typed SSA IR (`TileIR`), inlines `@triton.jit` helpers, evaluates `tl.constexpr` branches, recovers affine/SCEV `BlockSpec`s, auto-retiles `(1, BLOCK)` GPU rows into TPU-native `(8, BLOCK)` tiles, lowers fused loop kernels like FlashAttention via `pl.ds` dynamic slicing, audits Cloud TPU VMEM and `8×128` alignment, and emits verified `pl.pallas_call` modules.
+`triton2pallas` parses Python Triton kernels into a typed SSA IR (`TileIR`), inlines `@triton.jit` helpers, evaluates `tl.constexpr` branches, recovers affine/SCEV `BlockSpec`s, picks TPU-sized tiles automatically, lowers fused loop kernels like FlashAttention via `pl.ds` dynamic slicing, audits Cloud TPU VMEM and `8×128` alignment, and emits verified `pl.pallas_call` modules.
 
 ## Architecture
 
@@ -12,7 +12,7 @@ A deterministic Rust compiler and static TPU hardware verifier that lowers `@tri
    ▼  rustpython-parser + Helper Inlining + tl.constexpr Partial Evaluation
 Typed SSA TileIR (Structured For / If / While Regions)
    │
-   ▼  Affine + SCEV Loop Pointer Recurrence + TPU Auto-Retiling
+   ▼  Affine + SCEV Loop Pointer Recurrence + TPU Auto-Tiling
 BlockSpec Synthesis (Mixed-Rank, make_block_ptr/advance, pl.ds HBM Slicing)
    │
    ▼  Static TPU Hardware Audit (v5e / v5p / v6e)
@@ -25,29 +25,29 @@ Runnable pl.pallas_call (.py) + interpret=True / Cloud TPU Mosaic Parity
 ### Compiler Capabilities (v0.4.0)
 * **`tl.constexpr` Partial Evaluation & Helper Inlining:** Evaluates compile-time constants, prunes dead `if CONSTEXPR:` branches (e.g. `IS_CAUSAL`, `CAST_F32`, Gemma `OFFSET`), and statically inlines same-module `@triton.jit` helper functions (including tuple returns).
 * **SCEV Pointer Recurrence & `pl.ds` Dynamic Slicing:** Lifts pure matmul K-loops (`a_ptrs += BLOCK_K`, `tl.make_block_ptr` / `tl.advance`) into 3D Pallas grids, and lowers fused online-softmax loops (like **FlashAttention**) into Tier 2 HBM refs whose `pl.ds(iv, BLOCK_N)` blocks are copied into VMEM scratch buffers inside `jax.lax.fori_loop`.
-* **Automatic TPU Re-Tiling:** Vectorizes GPU-style 1-row-per-program `(1, BLOCK)` kernels into TPU-native `(8, BLOCK)` tiles and promotes row reductions to `axis=-1, keepdims=True`, because Pallas rejects one-row tiles on TPU. Row counts that are not a multiple of 8 are padded. A kernel that cannot be widened without changing its meaning is an error.
+* **Automatic TPU Tiling:** GPU kernels use small tiles because thousands of programs run at once. On TPU, one program handles many of those tiles as rows of an `(rows, BLOCK)` tile, and plain matmuls use blocks of up to 512. Per-tile math such as a norm still sees exactly one original tile. Inputs of any length are padded. A kernel that cannot be widened safely keeps its own tiles, or is an error if it uses one-row tiles, which Pallas rejects on TPU.
 * **Masked Tile & Layout Ops:** Lowers masked `tl.load(..., mask, other)` / `tl.store(..., mask)` to `jnp.where(...)`, plus `tl.permute`, `tl.join`, `tl.split`, and `tl.interleave`.
 
 ## 3-Tier Lowering Model
 
 | Tier | Target Execution | Lowered Constructs |
 | :--- | :--- | :--- |
-| **Tier 1 — Native TPU Mosaic** | Static VMEM DMA (`BlockSpec`), MXU `jnp.dot`, VPU elementwise & reductions | Affine pointer math, mixed-rank inputs (2D + 1D), automatic `(8, 128)` row vectorization, SCEV matmul K-loops, `tl.make_block_ptr`/`tl.advance`, folded `tl.constexpr` branches, inlined `@triton.jit` helpers |
+| **Tier 1 — Native TPU Mosaic** | Static VMEM DMA (`BlockSpec`), MXU `jnp.dot`, VPU elementwise & reductions | Affine pointer math, mixed-rank inputs (2D + 1D), automatic row tiling, plain SCEV matmul K-loops (any other work in or after the loop is an error), `tl.make_block_ptr`/`tl.advance`, folded `tl.constexpr` branches, inlined `@triton.jit` helpers |
 | **Tier 2 — Emulated Dynamic Pallas** | `pltpu.MemorySpace.HBM` refs + `pl.ds` block copies into VMEM + structured JAX control flow | Fused loop-carried kernels (**FlashAttention**), indirect gathers (`x_ptr + loaded_idx`, looked up in JAX before the kernel), runtime `if`/`else` (`lax.cond`), `while` (`lax.while_loop`) |
 | **Tier 3 — XLA Fallback** | Serialized `arbitrary` grid updates | GPU-only atomics (`tl.atomic_add`, `atomic_max`, `atomic_min`, `atomic_xchg`) |
 | **Hard Rejection** | Compile-time error (`E003` / `E201` / `E101`) | Raw NVIDIA PTX (`tl.inline_asm_elementwise`), VMEM budget overflow, scatters and other data-dependent addresses (plus all gathers under `--strict-mosaic`) |
 
-> **Known gaps.** A gather lowers only when its index is computed from loaded values alone, so embedding-style lookups (`table + idx * DIM + offs`) are rejected. Out-of-range indices are clipped. Atomics run only with `interpret=True`: JAX rejects them for TPU, because they read HBM directly.
+> **Known gaps.** A gather lowers only when its index is computed from loaded values alone, so embedding-style lookups (`table + idx * DIM + offs`) are rejected. Out-of-range indices are clipped. `tl.cumsum` runs only with `interpret=True`, because Pallas has no TPU lowering for it. Loop kernels such as FlashAttention keep the block sizes you give them, so pass larger ones for speed (for example `BLOCK_M=1024, BLOCK_N=1024`). Atomics run only with `interpret=True`: JAX rejects them for TPU, because they read HBM directly.
 
-## Automatic Retiling Example
+## Automatic Tiling Example
 
-Liger-Kernel's RMSNorm assigns 1 row per Triton program (`(1, 128)`). That would leave 7 of 8 TPU VPU sublanes empty, and Pallas does not accept such tiles on TPU, so they are widened to 8 rows:
+Liger-Kernel's RMSNorm handles one row per Triton program. On TPU, each program handles up to 64K elements, and the wrapper picks `_rows` from the input shape:
 
 ```text
 $ triton2pallas audit examples/11_liger_rmsnorm_constexpr.py
 Kernel: liger_rmsnorm_kernel
   Tier:       Tier 1 (Native TPU Mosaic)
-  BlockSpec:  x_ptr (Input, Vmem) shape=[Const(8), Param("BLOCK_SIZE")] idx=["pid_0", "0"]
+  BlockSpec:  x_ptr (Input, Vmem) shape=[Param("_rows"), Param("BLOCK_SIZE")] idx=["pid_0", "0"]
 ```
 
 ## TTIR Input
@@ -74,7 +74,7 @@ The files in `examples/ttir/` were generated by Triton 3.9.0 with `tests/dump_tt
 cargo build --release
 cargo test --all-targets
 
-# Compile Liger RMSNorm (widened to (8, 128) tiles) + verification
+# Compile Liger RMSNorm + verification
 triton2pallas compile examples/11_liger_rmsnorm_constexpr.py --target tpu-v6e --verify -o liger_tpu.py
 python liger_tpu.py
 
@@ -100,13 +100,13 @@ triton2pallas ir examples/11_liger_rmsnorm_constexpr.py --const OFFSET=1
 | `08_layernorm_mixed_precision.py` | `bf16`/`f32` `tl.cast` + variance reduction | Tier 1 • 1D `parallel` | PASS |
 | `09_scev_pointer_matmul.py` | Loop-carried `a_ptrs += BLOCK_K` SCEV | Tier 1 • 3D `(p, p, arb)` | PASS |
 | `10_block_ptr_matmul.py` | `tl.make_block_ptr` + `tl.advance` | Tier 1 • 3D `(p, p, arb)` | PASS |
-| `11_liger_rmsnorm_constexpr.py` | Mixed-rank `(1, BLOCK)` + `constexpr` + retiling | Tier 1 • 1D `parallel` | PASS (`7.153e-07`) |
+| `11_liger_rmsnorm_constexpr.py` | Mixed-rank `(1, BLOCK)` + `constexpr` + row tiling | Tier 1 • 1D `parallel` | PASS (`7.153e-07`) |
 | `12_flash_attention.py` | Fused online softmax + `pl.ds` loop slicing | Tier 2 • 1D `parallel` | PASS (`1.907e-06`) |
 | `14_masked_gather.py` | `x_ptr + loaded_idx` with masks | Tier 2 • 1D `parallel` | PASS (`0.000e+00`) |
 
 ## TPU Status
 
-No kernel in this suite has published results from real TPU hardware yet.
+On 2026-12-16 the example kernels ran on a Colab TPU v5e-1 with JAX 0.10.2, before automatic tiling was added. 24 of 26 passed. Both FlashAttention kernels exceeded the 1% limit at the TPU's default matmul precision; a follow-up run of the Python version at full precision matched to 1.7e-06, the same as plain JAX. Results with automatic tiling are not recorded yet.
 
 * **`--verify`** checks numerical results on CPU with `interpret=True`, which skips TPU-only rules.
 * **`tests/tpu_lowering.py`** checks, without hardware, that JAX accepts every example kernel for v5e, v5p and v6e. It does not run the TPU's own compiler.

@@ -1,9 +1,10 @@
-use crate::codegen::pallas::compute_live_compute_ids;
+use crate::codegen::pallas::trace_pointer_origins;
 use crate::diagnostics::{Diagnostic, Span};
 use crate::ir::{
-    AffineAtom, AffineCoeff, AffineExpr, CarryBinding, DimExpr, Inst, Kernel, LoweringTier, Op,
-    ParamKind, ValueId,
+    AffineAtom, AffineCoeff, AffineExpr, CarryBinding, CmpOp, DimExpr, Inst, Kernel, LoweringTier,
+    Op, ParamKind, ValueId,
 };
+use crate::passes::tiling::Tiling;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Whether a recovered `BlockSpec` corresponds to an input or output `Ref`.
@@ -49,7 +50,7 @@ impl BlockSpec {
     }
 
     /// One row per program: `(1, BLOCK_N)` indexed by `pid_0`.
-    fn is_unit_row(&self) -> bool {
+    pub(crate) fn is_unit_row(&self) -> bool {
         self.memory_space == MemorySpace::Vmem
             && self.block_shape.len() == 2
             && matches!(self.block_shape[0], DimExpr::Const(1))
@@ -73,7 +74,8 @@ pub struct AffineRecoveryResult {
     pub grid_rank: usize,
     pub reduction_axis: Option<u8>,
     pub has_loop_carried_compute: bool,
-    pub retiled_rows: Option<usize>,
+    /// TPU-sized tiles chosen by `passes::tiling`. `specs` keeps the kernel's original tiles.
+    pub tiling: Option<Tiling>,
     pub tier_reasons: Vec<TierReason>,
 }
 
@@ -305,6 +307,9 @@ pub fn recover_block_specs(kernel: &Kernel) -> Result<AffineRecoveryResult, Diag
     };
 
     ctx.analyze_insts(&kernel.body)?;
+    if ctx.lift_k_loop {
+        check_plain_matmul(kernel)?;
+    }
 
     let base_rank = ctx.max_grid_axis.map(|a| (a as usize) + 1).unwrap_or(1);
     let reduction_axis = if ctx.lift_k_loop {
@@ -356,116 +361,9 @@ pub fn recover_block_specs(kernel: &Kernel) -> Result<AffineRecoveryResult, Diag
         grid_rank,
         reduction_axis,
         has_loop_carried_compute: ctx.has_loop_carried_compute,
-        retiled_rows: None,
+        tiling: None,
         tier_reasons: ctx.tier_reasons,
     })
-}
-
-/// TPU auto-retiling pass: vectorizes 1-row-per-program `(1, BLOCK_N)` GPU kernels into
-/// `(8, BLOCK_N)` tiles. Pallas rejects one-row tiles on TPU, so a kernel that has them but cannot
-/// be retiled without changing its meaning is an error.
-pub fn retile_for_tpu(
-    kernel: &Kernel,
-    recovery: &mut AffineRecoveryResult,
-) -> Result<(), Diagnostic> {
-    const TPU_SUBLANES: usize = 8;
-    let Some(unit_row) = recovery.specs.iter().find(|s| s.is_unit_row()) else {
-        return Ok(());
-    };
-
-    let blocker = if recovery.grid_rank != 1 || recovery.reduction_axis.is_some() {
-        Some((
-            "the kernel uses more than one grid axis".to_string(),
-            unit_row.span,
-        ))
-    } else if let Some(s) = recovery
-        .specs
-        .iter()
-        .find(|s| !s.is_unit_row() && !s.grid_axes.is_empty())
-    {
-        Some((
-            format!(
-                "`{}` is also indexed by program_id but is not a row tile",
-                s.param_name
-            ),
-            s.span,
-        ))
-    } else {
-        retile_blocker(kernel)
-    };
-    if let Some((why, span)) = blocker {
-        return Err(Diagnostic::UnsupportedConstruct {
-            construct: format!("one-row tile on `{}`", unit_row.param_name),
-            reason: format!(
-                "Pallas rejects (1, N) tiles on TPU, and this kernel cannot be widened to {TPU_SUBLANES} rows because {why}"
-            ),
-            span,
-        });
-    }
-
-    for spec in recovery.specs.iter_mut().filter(|s| s.is_unit_row()) {
-        spec.block_shape[0] = DimExpr::Const(TPU_SUBLANES);
-    }
-    recovery.retiled_rows = Some(TPU_SUBLANES);
-    Ok(())
-}
-
-/// First computation that would mean something different on an `(8, N)` tile than on one row.
-fn retile_blocker(kernel: &Kernel) -> Option<(String, Span)> {
-    let live = compute_live_compute_ids(kernel);
-    kernel
-        .body
-        .iter()
-        .filter(|i| live.contains(&i.id))
-        .find_map(|inst| {
-            let why = match &inst.op {
-                // Elementwise ops broadcast over the added row dimension.
-                Op::Param(_)
-                | Op::ConstInt(_)
-                | Op::ConstFloat(_)
-                | Op::ConstBool(_)
-                | Op::Arange { .. }
-                | Op::Load { .. }
-                | Op::Store { .. }
-                | Op::Add(..)
-                | Op::Sub(..)
-                | Op::Mul(..)
-                | Op::Div(..)
-                | Op::FloorDiv(..)
-                | Op::Mod(..)
-                | Op::BitAnd(..)
-                | Op::BitOr(..)
-                | Op::Maximum(..)
-                | Op::Minimum(..)
-                | Op::Neg(_)
-                | Op::Not(_)
-                | Op::Cmp { .. }
-                | Op::Abs(_)
-                | Op::Exp(_)
-                | Op::Exp2(_)
-                | Op::Log(_)
-                | Op::Log2(_)
-                | Op::Rsqrt(_)
-                | Op::Sqrt(_)
-                | Op::Sigmoid(_)
-                | Op::Tanh(_)
-                | Op::Cos(_)
-                | Op::Sin(_)
-                | Op::Floor(_)
-                | Op::Ceil(_)
-                | Op::Cast { .. }
-                | Op::Where { .. } => return None,
-                // Codegen moves an axis-0 reduction over the row to `axis=-1, keepdims=True`.
-                Op::Sum { axis: Some(0), .. }
-                | Op::Max { axis: Some(0), .. }
-                | Op::Min { axis: Some(0), .. } => return None,
-                Op::ProgramId { .. } => {
-                    "it computes with program_id, which would no longer be the row number"
-                }
-                _ => "this operation assumes a single row",
-            };
-            Some((why.to_string(), inst.span))
-        })
 }
 
 impl<'a> RecoveryCtx<'a> {
@@ -849,6 +747,116 @@ impl<'a> RecoveryCtx<'a> {
             })
             .or_insert(spec);
     }
+}
+
+/// Lifted K-loops are emitted as `c += a @ b`, so anything else the kernel computes would be lost.
+fn check_plain_matmul(kernel: &Kernel) -> Result<(), Diagnostic> {
+    fn collect<'a>(insts: &'a [Inst], defs: &mut HashMap<ValueId, &'a Inst>) {
+        for inst in insts {
+            defs.insert(inst.id, inst);
+            if let Op::For { body, .. } = &inst.op {
+                collect(body, defs);
+            }
+        }
+    }
+    let mut defs = HashMap::new();
+    collect(&kernel.body, &mut defs);
+    let op = |id: &ValueId| defs.get(id).map(|i| &i.op);
+    let origins = trace_pointer_origins(kernel);
+    let inputs: Vec<&str> = kernel
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .filter(|n| {
+            defs.values().any(|i| {
+                matches!(&i.op, Op::Load { ptr, .. } if origins.get(ptr).is_some_and(|o| o == n))
+            })
+        })
+        .collect();
+
+    // Masks that only keep indices inside the matrix are implied by whole-block tiling.
+    fn is_bounds_mask(id: &ValueId, defs: &HashMap<ValueId, &Inst>) -> bool {
+        match defs.get(id).map(|i| &i.op) {
+            Some(Op::BitAnd(a, b)) => is_bounds_mask(a, defs) && is_bounds_mask(b, defs),
+            Some(
+                Op::BroadcastTo { value, .. }
+                | Op::ExpandDims { value, .. }
+                | Op::Reshape { value, .. },
+            ) => is_bounds_mask(value, defs),
+            Some(Op::Cmp { op, rhs, .. }) => matches!(
+                (op, defs.get(rhs).map(|i| &i.op)),
+                (CmpOp::Lt, Some(Op::Param(_))) | (CmpOp::Ge, Some(Op::ConstInt(0)))
+            ),
+            _ => false,
+        }
+    }
+    let bounds_only = |m: &Option<ValueId>| m.as_ref().is_none_or(|m| is_bounds_mask(m, &defs));
+    let loads = |id: &ValueId, name: Option<&&str>| {
+        matches!(op(id), Some(Op::Load { ptr, mask, .. })
+            if origins.get(ptr).map(String::as_str) == name.copied() && bounds_only(mask))
+    };
+    let is_plain = || -> Option<bool> {
+        let mut stores = kernel.body.iter().filter_map(|i| match &i.op {
+            Op::Store { value, mask, .. } => Some((value, mask)),
+            _ => None,
+        });
+        let (Some((value, mask)), None) = (stores.next(), stores.next()) else {
+            return None;
+        };
+        let Op::ExtractCarry { source, index } = op(value)? else {
+            return None;
+        };
+        let Op::For {
+            carries, yielded, ..
+        } = op(source)?
+        else {
+            return None;
+        };
+        let carry = carries.get(*index)?;
+        let (lhs, rhs) = match op(yielded.get(*index)?)? {
+            Op::Add(a, b) => match (op(a), op(b)) {
+                (
+                    Some(Op::Dot {
+                        lhs,
+                        rhs,
+                        acc: None,
+                    }),
+                    _,
+                ) if *b == carry.block_arg => (lhs, rhs),
+                (
+                    _,
+                    Some(Op::Dot {
+                        lhs,
+                        rhs,
+                        acc: None,
+                    }),
+                ) if *a == carry.block_arg => (lhs, rhs),
+                _ => return None,
+            },
+            Op::Dot { lhs, rhs, acc } if *acc == Some(carry.block_arg) => (lhs, rhs),
+            _ => return None,
+        };
+        Some(
+            inputs.len() == 2
+                && matches!(op(&carry.init)?, Op::Zeros { .. })
+                && loads(lhs, inputs.first())
+                && loads(rhs, inputs.get(1))
+                && bounds_only(mask),
+        )
+    };
+    if is_plain() == Some(true) {
+        return Ok(());
+    }
+    let span = kernel
+        .body
+        .iter()
+        .find(|i| matches!(i.op, Op::For { .. }))
+        .map_or(kernel.span, |i| i.span);
+    Err(Diagnostic::UnsupportedConstruct {
+        construct: "matmul loop".into(),
+        reason: "Only `acc += tl.dot(a, b)` from a zero `acc`, stored unchanged, can be lowered. Any other work on the operands or result would be dropped".into(),
+        span,
+    })
 }
 
 fn is_pure_matmul_k_loop(body: &[Inst]) -> bool {
