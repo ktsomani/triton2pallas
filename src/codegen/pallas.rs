@@ -203,7 +203,7 @@ pub fn emit_pallas_module(
             carry_index_maps: &carry_index_maps,
             inout_names: &inout_names,
             row_tiles: recovery.has_row_tiles(),
-            current_loop_iv: None,
+            current_loop: None,
         };
         emit_body(&mut out, &kernel.body, &ctx, 8);
     }
@@ -513,7 +513,8 @@ struct EmitCtx<'a> {
     inout_names: &'a HashSet<&'a str>,
     /// Each tile row is one original program (see `passes::tiling`).
     row_tiles: bool,
-    current_loop_iv: Option<ValueId>,
+    /// Innermost enclosing loop, whose `_iter_<id>` counts iterations from zero.
+    current_loop: Option<ValueId>,
 }
 
 fn format_ref_access(base: &str, ctx: &EmitCtx<'_>) -> String {
@@ -522,8 +523,9 @@ fn format_ref_access(base: &str, ctx: &EmitCtx<'_>) -> String {
             let mut slices = Vec::with_capacity(spec.block_shape.len());
             for (d, dim) in spec.block_shape.iter().enumerate() {
                 if spec.dynamic_loop_axes.contains(&d) {
-                    if let Some(iv) = ctx.current_loop_iv {
-                        slices.push(format!("pl.ds(v{}, {})", iv.0, fmt_dim(dim)));
+                    if let Some(l) = ctx.current_loop {
+                        let dim = fmt_dim(dim);
+                        slices.push(format!("pl.ds(_iter_{} * {dim}, {dim})", l.0));
                         continue;
                     }
                 }
@@ -559,9 +561,9 @@ fn format_block_slices(spec: &BlockSpec, ctx: &EmitCtx<'_>) -> String {
                 .index_map_exprs
                 .get(d)
                 .and_then(|e| e.strip_prefix("pid_"));
-            match (ctx.current_loop_iv, pid) {
-                (Some(iv), _) if spec.dynamic_loop_axes.contains(&d) => {
-                    format!("pl.ds(v{}, {dim})", iv.0)
+            match (ctx.current_loop, pid) {
+                (Some(l), _) if spec.dynamic_loop_axes.contains(&d) => {
+                    format!("pl.ds(_iter_{} * {dim}, {dim})", l.0)
                 }
                 (_, Some(axis)) => format!("pl.ds(pl.program_id({axis}) * {dim}, {dim})"),
                 _ => format!("pl.ds(0, {dim})"),
@@ -1544,7 +1546,7 @@ fn emit_for_region(
         .unwrap();
     }
     let body_ctx = EmitCtx {
-        current_loop_iv: Some(iv),
+        current_loop: Some(id),
         ..*ctx
     };
     emit_body(out, body, &body_ctx, indent + 4);
